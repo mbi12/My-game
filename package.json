@@ -4,6 +4,7 @@
   "private": true,
   "description": "Android application wrapper for the Seed Zero local learning app",
   "scripts": {
+    "test": "node scripts/test-offline-notes.mjs",
     "copy:web": "node scripts/copy-web-assets.mjs",
     "android:add": "npm run copy:web && cap add android",
     "android:sync": "npm run copy:web && cap sync android",

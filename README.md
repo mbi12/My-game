@@ -1,6 +1,6 @@
 # SEED ZERO
 
-A local-first hybrid learning app that learns input/response associations from examples. It combines exact recall with on-device sentence-vector retrieval, a small neural network, feedback, practice, and JSON backups. The learning data stays on-device; there is no hosted AI model.
+A local-first hybrid learning app that learns input/response associations from examples and can search your own notes offline. It combines exact recall with on-device sentence-vector retrieval, a small neural network, feedback, practice, imported text/Markdown notes, and JSON backups. Learning data stays on-device; there is no hosted AI model.
 
 ## Web version
 
@@ -41,3 +41,7 @@ what is your name? => I am Seed Zero.
 ```
 
 Blank lines and lines starting with `#` are ignored. Each batch accepts up to 1,000 valid pairs. Seed Zero is not pretrained, so its answers still need to come from examples you provide.
+
+## Import notes for offline search
+
+To add existing information without writing Q&A pairs, open **Memory management → Import notes for offline search**. Paste text or choose a `.txt`, `.md`, or `.markdown` file. Seed Zero splits the text into short passages and searches them on-device; a matching passage is shown with its document title. This is local retrieval, not generated answers, and it does not upload your notes. Each note can contain up to 250,000 characters, with up to 1,000,000 total indexed characters. Imported notes are included in **Export brain** backups and remain on-device across signed in-place app updates.

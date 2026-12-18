@@ -476,7 +476,17 @@
     .batch-status { min-height: 18px; margin-top: 7px; }
     .batch-track { margin: 8px 0 0; }
     #batchBar { width: 0; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2acb93, #8bffca); box-shadow: 0 0 10px rgba(81, 230, 180, .48); transition: width .2s ease; }
-    #file { display: none; }
+    .document-details summary { color: #b8c8dd; font-weight: 650; }
+    .document-details[open] summary { color: var(--green); }
+    .document-details textarea { min-height: 150px; }
+    .document-status { min-height: 18px; margin-top: 8px; }
+    .document-list { display: grid; gap: 8px; margin-top: 10px; }
+    .document-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 10px; background: rgba(9, 20, 33, .72); }
+    .document-item-copy { min-width: 0; }
+    .document-item-title { overflow: hidden; color: #d8e6f7; font-size: 11px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+    .document-item-meta { margin-top: 3px; color: var(--muted); font-size: 10px; }
+    .document-item .button { min-height: 34px; flex: 0 0 auto; padding: 7px 9px; }
+    #documentFile, #file { display: none; }
 
     footer {
       padding: 23px 10px 3px;
@@ -655,6 +665,26 @@
         <section class="card" aria-labelledby="memoryHeading">
           <div class="card-header"><span class="heading-icon" aria-hidden="true">▤</span><h3 id="memoryHeading">Memory management</h3></div>
           <p class="section-subtitle">Your learned data stays in this browser unless you export it.</p>
+          <details class="document-details">
+            <summary>Import notes for offline search</summary>
+            <p class="helper batch-help">Paste notes or choose a plain-text or Markdown file. Seed Zero splits it into passages and searches them on this device; it does not upload your notes or generate new facts.</p>
+            <div class="field-group">
+              <label class="field-label" for="documentTitle">Notes title</label>
+              <input id="documentTitle" maxlength="120" placeholder="Example: Biology notes">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="documentText">Paste notes</label>
+              <textarea id="documentText" maxlength="250000" placeholder="Paste class notes, FAQs, or other text here…"></textarea>
+            </div>
+            <div class="button-row">
+              <button class="button button-green" id="indexDocument" type="button">Index pasted notes</button>
+              <button class="button button-quiet" id="chooseDocument" type="button">Choose .txt / .md</button>
+            </div>
+            <input id="documentFile" type="file" accept=".txt,.md,.markdown,text/plain,text/markdown" aria-label="Choose a plain-text or Markdown notes file">
+            <div id="documentStatus" class="helper document-status" role="status" aria-live="polite">Notes are indexed locally and included in Export brain backups.</div>
+            <div id="documentList" class="document-list" aria-label="Imported notes"></div>
+            <button class="button button-red full" id="clearDocuments" type="button" hidden>Remove all imported notes</button>
+          </details>
           <div class="button-row memory-actions">
             <button class="button button-blue" id="backup" type="button">Export brain</button>
             <button class="button button-quiet" id="restore" type="button">Import brain</button>
@@ -669,7 +699,7 @@
       </aside>
     </div>
 
-    <footer>SEED ZERO v1.0 <span aria-hidden="true">·</span> PRIVATE BY DESIGN <span aria-hidden="true">·</span> NO ACCOUNT REQUIRED</footer>
+    <footer>SEED ZERO v1.0.1 <span aria-hidden="true">·</span> PRIVATE BY DESIGN <span aria-hidden="true">·</span> NO ACCOUNT REQUIRED</footer>
   </main>
 
   <script>
@@ -679,13 +709,25 @@
     const INPUT = 256;
     const HIDDEN = 64;
     const MAX_BATCH = 1000;
+    const MAX_DOCUMENTS = 100;
+    const MAX_DOCUMENT_CHARS = 250000;
+    const MAX_TOTAL_DOCUMENT_CHARS = 1000000;
+    const MAX_DOCUMENT_FILE_BYTES = 1024 * 1024;
+    const MAX_DOCUMENT_CHUNKS = 2000;
+    const MAX_DOCUMENT_CHUNK_CHARS = 700;
     const KEY = "seed_zero_hybrid_v1";
+    const DOCUMENT_STOP_WORDS = new Set([
+      "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "do", "does", "for", "from", "how", "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "that", "the", "their", "this", "to", "was", "we", "what", "when", "where", "which", "who", "why", "with", "you", "your"
+    ]);
 
     let last = null;
     let brain;
     let embeddingIndex = [];
     let embeddingRevision = 0;
     let indexedRevision = -1;
+    let documentIndex = [];
+    let documentRevision = 0;
+    let indexedDocumentRevision = -1;
 
     function randomArray(size, scale) {
       return Array.from({ length: size }, () => (Math.random() * 2 - 1) * scale);
@@ -698,6 +740,7 @@
         hiddenBias: Array(HIDDEN).fill(0),
         outputs: [],
         memory: [],
+        documents: [],
         steps: 0,
         rewards: 0,
         penalties: 0,
@@ -827,6 +870,149 @@
       return Math.max(0, Math.min(1, dot));
     }
 
+    const DOCUMENT_WORD_PATTERN = (() => {
+      try { return new RegExp("[\\p{L}\\p{N}]+", "gu"); }
+      catch (error) { return /[a-z0-9]+/g; }
+    })();
+
+    function documentTerms(text) {
+      return (String(text || "").toLocaleLowerCase().match(DOCUMENT_WORD_PATTERN) || [])
+        .filter(term => term.length > 1 && !DOCUMENT_STOP_WORDS.has(term));
+    }
+
+    function normalizeDocumentText(text) {
+      return String(text || "")
+        .replace(/\r\n?/g, "\n")
+        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+        .replace(/[ \t]+\n/g, "\n")
+        .replace(/[ \t]{2,}/g, " ")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    }
+
+    function splitLongDocumentText(text) {
+      const pieces = [];
+      let current = "";
+      for (const word of text.split(/\s+/).filter(Boolean)) {
+        if (word.length > MAX_DOCUMENT_CHUNK_CHARS) {
+          if (current) pieces.push(current);
+          current = "";
+          for (let start = 0; start < word.length; start += MAX_DOCUMENT_CHUNK_CHARS) {
+            pieces.push(word.slice(start, start + MAX_DOCUMENT_CHUNK_CHARS));
+          }
+          continue;
+        }
+        const next = current ? current + " " + word : word;
+        if (next.length > MAX_DOCUMENT_CHUNK_CHARS) {
+          if (current) pieces.push(current);
+          current = word;
+        } else {
+          current = next;
+        }
+      }
+      if (current) pieces.push(current);
+      return pieces;
+    }
+
+    function splitDocumentText(source) {
+      const text = normalizeDocumentText(source);
+      if (!text) return [];
+      const chunks = [];
+
+      for (const paragraph of text.split(/\n\s*\n/).filter(Boolean)) {
+        let current = "";
+        const sentences = paragraph.match(/[^.!?]+(?:[.!?]+|$)/g) || [paragraph];
+        for (const rawSentence of sentences) {
+          const sentence = rawSentence.trim().replace(/\s+/g, " ");
+          if (!sentence) continue;
+          if (sentence.length > MAX_DOCUMENT_CHUNK_CHARS) {
+            if (current) chunks.push(current);
+            current = "";
+            chunks.push(...splitLongDocumentText(sentence));
+            continue;
+          }
+          const next = current ? current + " " + sentence : sentence;
+          if (next.length > MAX_DOCUMENT_CHUNK_CHARS) {
+            if (current) chunks.push(current);
+            current = sentence;
+          } else {
+            current = next;
+          }
+        }
+        if (current) chunks.push(current);
+      }
+      return chunks;
+    }
+
+    function invalidateDocumentIndex() {
+      documentRevision++;
+      indexedDocumentRevision = -1;
+      documentIndex = [];
+      documentTermFrequency = new Map();
+    }
+
+    let documentTermFrequency = new Map();
+
+    function ensureDocumentIndex() {
+      if (indexedDocumentRevision === documentRevision) return;
+      const entries = [];
+      const frequencies = new Map();
+      for (const document of brain.documents || []) {
+        for (const text of document.chunks) {
+          const terms = new Set(documentTerms(document.title + " " + text));
+          for (const term of terms) frequencies.set(term, (frequencies.get(term) || 0) + 1);
+          entries.push({
+            title: document.title,
+            text,
+            normalized: normalize(text),
+            terms,
+            features: features(document.title + " " + text)
+          });
+        }
+      }
+      documentIndex = entries;
+      documentTermFrequency = frequencies;
+      indexedDocumentRevision = documentRevision;
+    }
+
+    function searchDocuments(query) {
+      ensureDocumentIndex();
+      if (!documentIndex.length) return null;
+      const queryTerms = Array.from(new Set(documentTerms(query)));
+      if (!queryTerms.length) return null;
+
+      const queryFeatures = features(query);
+      const normalizedQuery = normalize(query);
+      let best = null;
+      for (const passage of documentIndex) {
+        let totalWeight = 0;
+        let matchedWeight = 0;
+        let matches = 0;
+        for (const term of queryTerms) {
+          const frequency = documentTermFrequency.get(term) || 0;
+          const weight = 1 + Math.log((documentIndex.length + 1) / (frequency + 1));
+          totalWeight += weight;
+          if (passage.terms.has(term)) {
+            matchedWeight += weight;
+            matches++;
+          }
+        }
+        const phraseMatch = normalizedQuery.length >= 3 && passage.normalized.includes(normalizedQuery);
+        if (!matches && !phraseMatch) continue;
+
+        const coverage = totalWeight ? matchedWeight / totalWeight : 0;
+        const characterMatch = cosineSparse(queryFeatures, passage.features);
+        const score = Math.min(1, coverage * 0.68 + characterMatch * 0.22 + (phraseMatch ? 0.10 : 0));
+        if (!best || score > best.score) {
+          best = { kind: "document", title: passage.title, text: passage.text, score, matchedTerms: matches };
+        }
+      }
+
+      if (!best) return null;
+      const threshold = queryTerms.length === 1 ? 0.42 : 0.28;
+      return best.score >= threshold ? best : null;
+    }
+
     function outputScore(node, h) {
       let sum = node.bias;
       for (let j = 0; j < HIDDEN; j++) sum += node.weights[j] * h[j];
@@ -949,18 +1135,29 @@
     // Exact memory wins; otherwise return a nearby learned example only when the local match is strong.
     function predict(text) {
       const input = normalize(text);
-      if (!brain.outputs.length) return null;
-
       const known = brain.memory
         .filter(m => m.input === input && m.strength > 0)
         .sort((a, b) => b.strength - a.strength);
-      const x = features(input);
-      const h = hiddenLayer(x);
 
       if (known.length) {
         return { input, index: known[0].output, source: "Exact memory", score: 1 };
       }
 
+      const noteMatch = searchDocuments(input);
+      if (noteMatch) {
+        return {
+          input,
+          kind: "document",
+          title: noteMatch.title,
+          text: noteMatch.text,
+          source: "Offline notes",
+          score: noteMatch.score
+        };
+      }
+      if (!brain.outputs.length) return null;
+
+      const x = features(input);
+      const h = hiddenLayer(x);
       const rejected = new Set(brain.memory
         .filter(m => m.input === input && m.strength <= 0)
         .map(m => m.output));
@@ -1043,8 +1240,17 @@
 
       if (!last) {
         bubble("???", "ai");
-        $("score").textContent = "No sufficiently strong prediction. Teach a response.";
+        $("score").textContent = "No sufficiently strong prediction. Teach a response or import notes.";
         $("bar").style.width = "0%";
+        feedbackButtons(false);
+        return;
+      }
+
+      if (last.kind === "document") {
+        bubble("From “" + last.title + "”:\n" + last.text, "ai");
+        const percentage = Math.round(last.score * 100);
+        $("score").textContent = last.source + " · Passage match: " + percentage + "%";
+        $("bar").style.width = Math.max(0, Math.min(100, percentage)) + "%";
         feedbackButtons(false);
         return;
       }
@@ -1077,6 +1283,7 @@
         "\nOutput neurons: " + brain.outputs.length +
         "\nSemantic retrieval: On-device learned vectors" +
         "\nTraining steps: " + brain.steps +
+        "\nImported note documents: " + (brain.documents || []).length +
         "\nPositive feedback: " + brain.rewards +
         "\nNegative feedback: " + brain.penalties +
         "\nLearning rate: " + brain.lr.toFixed(2) +
@@ -1092,6 +1299,24 @@
     }
 
     // Persistence and validation.
+    function validDocuments(documents) {
+      if (documents === undefined) return true;
+      if (!Array.isArray(documents) || documents.length > MAX_DOCUMENTS) return false;
+      let totalCharacters = 0;
+      for (const document of documents) {
+        if (!document || typeof document.title !== "string" || !document.title.trim() || document.title.length > 120 ||
+            !Array.isArray(document.chunks) || !document.chunks.length || document.chunks.length > MAX_DOCUMENT_CHUNKS) return false;
+        let documentCharacters = 0;
+        for (const chunk of document.chunks) {
+          if (typeof chunk !== "string" || !chunk.trim() || chunk.length > MAX_DOCUMENT_CHUNK_CHARS) return false;
+          documentCharacters += chunk.length;
+          totalCharacters += chunk.length;
+          if (documentCharacters > MAX_DOCUMENT_CHARS || totalCharacters > MAX_TOTAL_DOCUMENT_CHARS) return false;
+        }
+      }
+      return true;
+    }
+
     function validBrain(b) {
       const finite = value => Number.isFinite(value) && Math.abs(value) < 1000000;
       const vector = (a, size) => Array.isArray(a) && a.length === size && a.every(finite);
@@ -1105,20 +1330,24 @@
         b.outputs.every(o => o && typeof o.text === "string" && o.text.length <= 1000 && vector(o.weights, HIDDEN) && finite(o.bias)) &&
         Array.isArray(b.memory) && b.memory.length <= 50000 &&
         b.memory.every(m => m && typeof m.input === "string" && m.input.length <= 500 && counter(m.output) && m.output < b.outputs.length && Number.isSafeInteger(m.strength)) &&
+        validDocuments(b.documents) &&
         counter(b.steps) && counter(b.rewards) && counter(b.penalties) &&
         finite(b.lr) && b.lr >= 0.01 && b.lr <= 0.30
       );
     }
 
     function save() {
+      let saved = false;
       try {
         localStorage.setItem(KEY, JSON.stringify(brain));
         $("notice").textContent = "";
+        saved = true;
       } catch (error) {
         $("notice").textContent = "Automatic storage is unavailable or full. Export your brain to keep a backup.";
       }
       updateStats();
       if (!$("memory").hidden) inspect();
+      return saved;
     }
 
     function load() {
@@ -1128,6 +1357,7 @@
           const data = JSON.parse(saved);
           if (validBrain(data)) {
             brain = data;
+            if (!Array.isArray(brain.documents)) brain.documents = [];
             return;
           }
           $("notice").textContent = "Saved brain is invalid. Restore a backup if available.";
@@ -1149,6 +1379,146 @@
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
       system("Export requested. Check your Downloads folder.");
+    }
+
+    function totalDocumentCharacters(documents = brain.documents || []) {
+      return documents.reduce((total, document) =>
+        total + document.chunks.reduce((sum, chunk) => sum + chunk.length, 0), 0);
+    }
+
+    function addDocument(title, source) {
+      const text = normalizeDocumentText(source);
+      if (!text) return { ok: false, message: "No text found. Paste notes or choose a text file." };
+      if (text.length > MAX_DOCUMENT_CHARS) {
+        return { ok: false, message: "This document is too large. Keep each note under 250,000 characters." };
+      }
+      if (brain.documents.length >= MAX_DOCUMENTS) {
+        return { ok: false, message: "The notes library is full. Remove a note before adding another." };
+      }
+      if (totalDocumentCharacters() + text.length > MAX_TOTAL_DOCUMENT_CHARS) {
+        return { ok: false, message: "The notes library is full. Export a brain backup or remove notes to free space." };
+      }
+
+      const cleanTitle = normalizeDocumentText(title).replace(/\s+/g, " ").slice(0, 120) ||
+        "Imported notes " + (brain.documents.length + 1);
+      const chunks = splitDocumentText(text);
+      if (!chunks.length) return { ok: false, message: "No searchable passages found in that text." };
+      const duplicate = brain.documents.some(document =>
+        document.title === cleanTitle && document.chunks.length === chunks.length &&
+        document.chunks.every((chunk, index) => chunk === chunks[index]));
+      if (duplicate) return { ok: false, message: "Those notes are already in your library." };
+
+      const document = { title: cleanTitle, chunks };
+      brain.documents.push(document);
+      invalidateDocumentIndex();
+      if (!save()) {
+        brain.documents.pop();
+        invalidateDocumentIndex();
+        renderDocuments();
+        return { ok: false, message: "Could not save these notes. Export a backup or remove some stored data, then try again." };
+      }
+      renderDocuments();
+      return { ok: true, message: "Indexed " + chunks.length.toLocaleString() + " passages from “" + cleanTitle + "”." };
+    }
+
+    function renderDocuments() {
+      const list = $("documentList");
+      const clearButton = $("clearDocuments");
+      const documents = brain.documents || [];
+      list.replaceChildren();
+      clearButton.hidden = documents.length === 0;
+
+      if (!documents.length) {
+        const empty = document.createElement("div");
+        empty.className = "helper document-item-meta";
+        empty.textContent = "No imported notes yet.";
+        list.appendChild(empty);
+        return;
+      }
+
+      documents.forEach((note, index) => {
+        const item = document.createElement("div");
+        item.className = "document-item";
+        const copy = document.createElement("div");
+        copy.className = "document-item-copy";
+        const title = document.createElement("div");
+        title.className = "document-item-title";
+        title.textContent = note.title;
+        const meta = document.createElement("div");
+        meta.className = "document-item-meta";
+        meta.textContent = note.chunks.length.toLocaleString() + " searchable passages";
+        copy.append(title, meta);
+        const remove = document.createElement("button");
+        remove.className = "button button-quiet";
+        remove.type = "button";
+        remove.textContent = "Remove";
+        remove.setAttribute("aria-label", "Remove " + note.title);
+        remove.addEventListener("click", () => removeDocument(index));
+        item.append(copy, remove);
+        list.appendChild(item);
+      });
+    }
+
+    function removeDocument(index) {
+      const document = brain.documents[index];
+      if (!document || !confirm("Remove “" + document.title + "” from offline notes? Learned examples will stay.")) return;
+      const previous = brain.documents;
+      brain.documents = previous.filter((item, itemIndex) => itemIndex !== index);
+      invalidateDocumentIndex();
+      if (!save()) {
+        brain.documents = previous;
+        invalidateDocumentIndex();
+        renderDocuments();
+        return;
+      }
+      renderDocuments();
+      $("documentStatus").textContent = "Removed “" + document.title + "”. Your learned examples were kept.";
+    }
+
+    function clearDocuments() {
+      if (!brain.documents.length || !confirm("Remove all imported notes? Your learned Q&A examples will stay.")) return;
+      const previous = brain.documents;
+      brain.documents = [];
+      invalidateDocumentIndex();
+      if (!save()) {
+        brain.documents = previous;
+        invalidateDocumentIndex();
+        renderDocuments();
+        return;
+      }
+      renderDocuments();
+      $("documentStatus").textContent = "All imported notes removed. Learned examples were kept.";
+    }
+
+    function indexPastedDocument() {
+      const result = addDocument($("documentTitle").value, $("documentText").value);
+      $("documentStatus").textContent = result.message;
+      if (result.ok) {
+        $("documentTitle").value = "";
+        $("documentText").value = "";
+      }
+    }
+
+    function importDocumentFile(file) {
+      if (!file) return;
+      if (!/\.(txt|md|markdown)$/i.test(file.name) && !["text/plain", "text/markdown"].includes(file.type)) {
+        $("documentStatus").textContent = "Choose a .txt or .md text file. PDFs and Word files are not supported yet.";
+        return;
+      }
+      if (file.size > MAX_DOCUMENT_FILE_BYTES) {
+        $("documentStatus").textContent = "That file is over 1 MB. Choose a smaller text file or paste a shorter section.";
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = String(reader.result || "");
+        const title = file.name.replace(/\.(txt|md|markdown)$/i, "");
+        const result = addDocument(title, text);
+        $("documentStatus").textContent = result.message;
+      };
+      reader.onerror = () => { $("documentStatus").textContent = "Could not read that file. Try pasting its text instead."; };
+      reader.readAsText(file);
     }
 
     function clearChat() {
@@ -1460,6 +1830,14 @@
 
     $("backup").addEventListener("click", exportBrain);
     $("restore").addEventListener("click", () => $("file").click());
+    $("indexDocument").addEventListener("click", indexPastedDocument);
+    $("chooseDocument").addEventListener("click", () => $("documentFile").click());
+    $("documentFile").addEventListener("change", function () {
+      const file = this.files[0];
+      this.value = "";
+      importDocumentFile(file);
+    });
+    $("clearDocuments").addEventListener("click", clearDocuments);
 
     $("file").addEventListener("change", function () {
       const file = this.files[0];
@@ -1477,9 +1855,12 @@
           if (!validBrain(data)) throw new Error("Invalid brain");
           if (!confirm("Replace the current brain with this backup?")) return;
           brain = data;
+          if (!Array.isArray(brain.documents)) brain.documents = [];
           invalidateEmbeddingIndex();
+          invalidateDocumentIndex();
           clearChat();
           save();
+          renderDocuments();
           system("Brain restored.");
         } catch (error) {
           system("Invalid or damaged backup.");
@@ -1495,14 +1876,18 @@
       if (!confirm("This is permanent without a backup. Continue?")) return;
       brain = createBrain();
       invalidateEmbeddingIndex();
+      invalidateDocumentIndex();
       clearChat();
       save();
+      renderDocuments();
       system("New untrained brain initialized.");
     });
 
     load();
     invalidateEmbeddingIndex();
+    invalidateDocumentIndex();
     updateStats();
+    renderDocuments();
     system(brain.memory.length ? "Saved brain loaded." : "Untrained brain initialized. Awaiting first lesson.");
     setupPWA();
   </script>

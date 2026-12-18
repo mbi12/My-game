@@ -40,6 +40,9 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
+      - name: Test offline notes import and retrieval
+        run: npm test
+
       - name: Sync web app into Android project
         run: npm run android:sync
 
