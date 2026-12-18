@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Seed Zero</string>
+    <string name="title_activity_main">Seed Zero</string>
+    <string name="package_name">com.seedzero.app</string>
+    <string name="custom_url_scheme">com.seedzero.app</string>
+</resources>

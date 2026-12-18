@@ -1,0 +1,28 @@
+{
+  "id": "./",
+  "name": "Seed Zero — Hybrid Learning System",
+  "short_name": "Seed Zero",
+  "description": "A private, local-first learning app that remembers examples and finds similar answers offline.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#07111e",
+  "theme_color": "#07111e",
+  "categories": ["education", "productivity"],
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

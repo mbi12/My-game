@@ -1,0 +1,23 @@
+{
+  "name": "seed-zero-android",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Android application wrapper for the Seed Zero local learning app",
+  "scripts": {
+    "copy:web": "node scripts/copy-web-assets.mjs",
+    "android:add": "npm run copy:web && cap add android",
+    "android:sync": "npm run copy:web && cap sync android",
+    "android:open": "cap open android",
+    "android:debug": "npm run android:sync && cd android && ./gradlew assembleDebug",
+    "android:release": "npm run android:sync && cd android && ./gradlew assembleRelease",
+    "android:signing:generate": "bash scripts/create-android-signing-key.sh",
+    "android:signing:publish": "bash scripts/publish-android-signing-secrets.sh"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.7.1",
+    "@capacitor/core": "8.7.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.7.1"
+  }
+}

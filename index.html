@@ -1,0 +1,1510 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07111e">
+  <meta name="description" content="A private, local-first hybrid learning system. Teach Seed Zero and watch it learn from your examples.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Seed Zero">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <title>SEED ZERO — Hybrid Learning System</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #07111e;
+      --panel: rgba(14, 26, 42, .92);
+      --panel-raised: #122238;
+      --panel-soft: #0b1727;
+      --border: rgba(153, 185, 220, .14);
+      --border-strong: rgba(153, 185, 220, .24);
+      --text: #e8f0fc;
+      --muted: #93a8c3;
+      --faint: #60758f;
+      --green: #51e6b4;
+      --green-deep: #0b745d;
+      --red: #ff879c;
+      --blue: #8fc1ff;
+      --yellow: #ffd166;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      min-width: 320px;
+      min-height: 100vh;
+      margin: 0;
+      color: var(--text);
+      background:
+        radial-gradient(ellipse at 12% -10%, rgba(14, 126, 108, .18), transparent 36rem),
+        radial-gradient(ellipse at 100% 20%, rgba(32, 74, 135, .14), transparent 34rem),
+        var(--bg);
+    }
+
+    button, input, textarea { font: inherit; }
+    button { -webkit-tap-highlight-color: transparent; }
+
+    .app {
+      width: min(1120px, 100%);
+      margin: 0 auto;
+      padding: 28px 24px 22px;
+    }
+
+    .masthead {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 4px 2px 24px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 17px;
+      min-width: 0;
+    }
+
+    .header-actions { display: flex; align-items: center; gap: 9px; }
+    .install-button { min-height: 36px; padding: 8px 11px; white-space: nowrap; }
+    .app-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      margin: 0 0 14px;
+      padding: 12px 14px;
+      border: 1px solid rgba(81, 230, 180, .28);
+      border-radius: 13px;
+      background: linear-gradient(100deg, rgba(16, 76, 63, .88), rgba(16, 39, 57, .95));
+      box-shadow: 0 12px 28px rgba(0, 0, 0, .15);
+    }
+    .app-banner[hidden] { display: none; }
+    .app-banner-copy { color: #c9f5e4; font-size: 12px; line-height: 1.5; }
+    .app-banner-copy strong { display: block; color: #edfff7; font-size: 13px; }
+    .app-banner-actions { display: flex; flex: 0 0 auto; gap: 7px; }
+    .app-banner-actions .button { min-height: 35px; padding: 8px 10px; }
+
+    .orb {
+      position: relative;
+      flex: 0 0 66px;
+      width: 66px;
+      height: 66px;
+      border: 1px solid rgba(179, 255, 229, .42);
+      border-radius: 50%;
+      background: radial-gradient(circle at 34% 27%, #d6fff0 0, #8cfbd6 11%, #13d8a0 36%, #08746d 70%, #062c3a 100%);
+      box-shadow: 0 0 20px rgba(27, 238, 176, .2), 0 0 52px rgba(0, 255, 184, .14), inset -9px -10px 22px rgba(1, 20, 35, .48);
+    }
+
+    .orb::after {
+      position: absolute;
+      inset: 12px 15px auto auto;
+      width: 13px;
+      height: 8px;
+      border-radius: 50%;
+      background: rgba(238, 255, 250, .65);
+      filter: blur(3px);
+      content: "";
+      transform: rotate(-35deg);
+    }
+
+    .brand-copy { min-width: 0; }
+    h1 {
+      margin: 0;
+      font-size: clamp(22px, 4vw, 30px);
+      line-height: 1.15;
+      letter-spacing: .24em;
+      font-weight: 760;
+    }
+
+    .subtitle {
+      margin-top: 7px;
+      color: var(--green);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: .2em;
+      text-transform: uppercase;
+    }
+
+    .offline-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex: 0 0 auto;
+      padding: 9px 12px;
+      border: 1px solid rgba(81, 230, 180, .2);
+      border-radius: 999px;
+      background: rgba(22, 74, 64, .22);
+      color: #b7f5df;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .1em;
+    }
+
+    .offline-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 9px rgba(81, 230, 180, .8);
+    }
+
+    #notice {
+      display: none;
+      margin: 0 0 14px;
+      padding: 11px 14px;
+      border: 1px solid rgba(255, 209, 102, .24);
+      border-radius: 12px;
+      background: rgba(111, 78, 14, .18);
+      color: var(--yellow);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    #notice:not(:empty) { display: block; }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .stat {
+      min-height: 85px;
+      padding: 15px 16px;
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      background: linear-gradient(145deg, rgba(18, 34, 56, .88), rgba(12, 25, 42, .85));
+      box-shadow: 0 12px 28px rgba(0, 0, 0, .12);
+    }
+
+    .number {
+      color: var(--green);
+      font-size: 24px;
+      line-height: 1.05;
+      font-weight: 750;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .label {
+      margin-top: 7px;
+      color: var(--muted);
+      font-size: 11px;
+      letter-spacing: .03em;
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.42fr) minmax(300px, .88fr);
+      align-items: start;
+      gap: 16px;
+    }
+
+    .side-column { display: grid; gap: 16px; }
+
+    .card {
+      min-width: 0;
+      padding: 19px;
+      border: 1px solid var(--border);
+      border-radius: 19px;
+      background: var(--panel);
+      box-shadow: 0 15px 38px rgba(0, 0, 0, .16);
+      backdrop-filter: blur(12px);
+    }
+
+    .chat-card { padding: 20px; }
+
+    .section-heading {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 15px;
+    }
+
+    h2, h3 { margin: 0; }
+    h2 { font-size: 16px; letter-spacing: .01em; }
+    h3 { font-size: 14px; font-weight: 720; }
+
+    .section-subtitle {
+      margin-top: 5px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .chat-log {
+      display: flex;
+      min-height: 320px;
+      max-height: 52vh;
+      flex-direction: column;
+      overflow-y: auto;
+      padding: 10px 8px;
+      border: 1px solid rgba(153, 185, 220, .09);
+      border-radius: 15px;
+      background: rgba(5, 13, 23, .62);
+      scrollbar-color: #35536d transparent;
+      scrollbar-width: thin;
+    }
+
+    .empty-state {
+      display: grid;
+      flex: 1;
+      place-content: center;
+      padding: 30px 16px;
+      color: var(--faint);
+      text-align: center;
+    }
+
+    .empty-icon {
+      margin-bottom: 10px;
+      color: rgba(81, 230, 180, .68);
+      font-size: 24px;
+    }
+
+    .empty-state strong {
+      color: #a8bbd3;
+      font-size: 13px;
+      font-weight: 650;
+    }
+
+    .empty-state span {
+      max-width: 250px;
+      margin: 6px auto 0;
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    .bubble {
+      max-width: min(88%, 560px);
+      margin: 7px 0;
+      padding: 11px 14px;
+      border-radius: 15px;
+      font-size: 14px;
+      line-height: 1.55;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+
+    .bubble.user {
+      align-self: flex-end;
+      border: 1px solid rgba(81, 230, 180, .25);
+      border-bottom-right-radius: 5px;
+      background: linear-gradient(135deg, #0b735e, #09604f);
+      color: #effff9;
+    }
+
+    .bubble.ai {
+      align-self: flex-start;
+      border: 1px solid rgba(153, 185, 220, .12);
+      border-bottom-left-radius: 5px;
+      background: #182a40;
+      color: #e5eefb;
+    }
+
+    .bubble.system {
+      align-self: center;
+      max-width: 100%;
+      padding: 6px 8px;
+      color: #95abc5;
+      font-size: 11px;
+      text-align: center;
+    }
+
+    .ask-form { margin-top: 13px; }
+
+    .composer {
+      display: flex;
+      align-items: stretch;
+      gap: 9px;
+    }
+
+    input:not([type="range"]), textarea {
+      width: 100%;
+      min-width: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      outline: none;
+      background: #091421;
+      color: var(--text);
+      font-size: 14px;
+      transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+    }
+
+    input:not([type="range"]) { min-height: 46px; padding: 12px 14px; }
+    textarea { min-height: 78px; padding: 12px 14px; resize: vertical; line-height: 1.5; }
+
+    input::placeholder, textarea::placeholder { color: #60758f; }
+    input:focus, textarea:focus {
+      border-color: rgba(81, 230, 180, .68);
+      background: #0a1826;
+      box-shadow: 0 0 0 3px rgba(81, 230, 180, .08);
+    }
+
+    .button {
+      display: inline-flex;
+      min-height: 42px;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 11px 13px;
+      border: 1px solid transparent;
+      border-radius: 11px;
+      background: #20344d;
+      color: #e2edfb;
+      font-size: 12px;
+      font-weight: 720;
+      line-height: 1.2;
+      text-align: center;
+      cursor: pointer;
+      transition: transform .14s ease, filter .14s ease, border-color .14s ease, background .14s ease;
+    }
+
+    .button:hover:not(:disabled) { filter: brightness(1.13); }
+    .button:active:not(:disabled) { transform: translateY(1px) scale(.985); }
+    .button:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--green);
+      outline-offset: 3px;
+    }
+    .button:disabled { opacity: .38; cursor: not-allowed; }
+    .button-green { background: var(--green); color: #05281d; }
+    .button-red { border-color: rgba(255, 135, 156, .12); background: rgba(115, 35, 54, .47); color: #ff9bad; }
+    .button-blue { background: #224a7c; color: #d2e7ff; }
+    .button-quiet { border-color: var(--border); background: rgba(18, 34, 56, .48); color: #cad8ea; }
+    .send-button { min-width: 105px; }
+    .button-row { display: flex; gap: 9px; margin-top: 10px; }
+    .button-row > .button { flex: 1; min-width: 0; }
+    .full { width: 100%; margin-top: 10px; }
+
+    .track {
+      height: 5px;
+      margin: 15px 0 8px;
+      overflow: hidden;
+      border-radius: 99px;
+      background: #203148;
+    }
+
+    #bar {
+      width: 0;
+      height: 100%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, #2acb93, #8bffca);
+      box-shadow: 0 0 10px rgba(81, 230, 180, .48);
+      transition: width .35s ease;
+    }
+
+    .score-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    #score { color: var(--muted); font-size: 11px; line-height: 1.45; }
+    .score-hint { color: var(--faint); font-size: 10px; text-align: right; }
+    .feedback-row { margin-top: 9px; }
+    .feedback-row .button { min-height: 39px; }
+
+    .field-group { margin-top: 13px; }
+    .field-label {
+      display: block;
+      margin: 0 0 7px 1px;
+      color: #a1b4cc;
+      font-size: 11px;
+      font-weight: 620;
+    }
+
+    .card-header { display: flex; align-items: center; gap: 9px; margin-bottom: 3px; }
+    .heading-icon {
+      display: grid;
+      width: 26px;
+      height: 26px;
+      flex: 0 0 26px;
+      place-items: center;
+      border: 1px solid rgba(81, 230, 180, .16);
+      border-radius: 8px;
+      background: rgba(25, 90, 73, .2);
+      font-size: 13px;
+    }
+
+    .range-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .range-value { color: var(--green); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    input[type="range"] {
+      display: block;
+      width: 100%;
+      height: 21px;
+      margin: 9px 0 4px;
+      accent-color: var(--green);
+      cursor: pointer;
+    }
+
+    .helper, .small {
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 1.6;
+    }
+
+    #memory {
+      max-height: 280px;
+      margin: 13px 0 0;
+      padding: 13px;
+      overflow: auto;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      background: #091421;
+      color: #bfd0e4;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    details {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid rgba(153, 185, 220, .1);
+    }
+
+    summary { color: #9fb3cd; font-size: 11px; cursor: pointer; }
+    details p { margin: 8px 0 0; }
+    .memory-actions { margin-top: 13px; }
+    .batch-details summary { color: #b8c8dd; font-weight: 650; }
+    .batch-details[open] summary { color: var(--green); }
+    .batch-help { margin: 9px 0 12px; }
+    .batch-details code { color: #b7f5df; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .batch-details textarea { min-height: 132px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .batch-status { min-height: 18px; margin-top: 7px; }
+    .batch-track { margin: 8px 0 0; }
+    #batchBar { width: 0; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2acb93, #8bffca); box-shadow: 0 0 10px rgba(81, 230, 180, .48); transition: width .2s ease; }
+    #file { display: none; }
+
+    footer {
+      padding: 23px 10px 3px;
+      color: #60758f;
+      font-size: 10px;
+      letter-spacing: .06em;
+      text-align: center;
+    }
+
+    @media (max-width: 820px) {
+      .app { width: min(720px, 100%); padding: 22px 18px; }
+      .workspace { grid-template-columns: 1fr; }
+      .side-column { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+      .side-column .card:last-child { grid-column: 1 / -1; }
+      .chat-log { min-height: 285px; max-height: 43vh; }
+    }
+
+    @media (max-width: 560px) {
+      .app { padding: 17px 13px 18px; }
+      .masthead { align-items: flex-start; padding-bottom: 19px; }
+      .header-actions { gap: 6px; }
+      .install-button { min-height: 33px; padding: 7px 9px; font-size: 10px; }
+      .app-banner { align-items: flex-start; flex-direction: column; }
+      .app-banner-actions { width: 100%; }
+      .brand { gap: 12px; }
+      .orb { flex-basis: 53px; width: 53px; height: 53px; }
+      .subtitle { font-size: 8px; letter-spacing: .15em; }
+      .offline-pill { padding: 8px 9px; font-size: 9px; }
+      .offline-pill .offline-label { display: none; }
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-bottom: 12px; }
+      .stat { min-height: 75px; padding: 13px 14px; }
+      .number { font-size: 21px; }
+      .workspace, .side-column { gap: 12px; }
+      .side-column { grid-template-columns: 1fr; }
+      .side-column .card:last-child { grid-column: auto; }
+      .card, .chat-card { padding: 16px; border-radius: 16px; }
+      .chat-log { min-height: 245px; max-height: 38vh; }
+      .bubble { max-width: 94%; font-size: 13px; }
+      .composer { gap: 7px; }
+      .send-button { min-width: 84px; padding-inline: 10px; }
+      .score-row { align-items: flex-start; flex-direction: column; gap: 3px; }
+      .score-hint { text-align: left; }
+    }
+
+    @media (max-width: 370px) {
+      .masthead { gap: 9px; }
+      .brand { gap: 8px; }
+      h1 { font-size: 19px; letter-spacing: .17em; }
+      .orb { flex-basis: 47px; width: 47px; height: 47px; }
+      .offline-pill { padding: 7px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header class="masthead">
+      <div class="brand">
+        <div class="orb" aria-hidden="true"></div>
+        <div class="brand-copy">
+          <h1>SEED ZERO</h1>
+          <div class="subtitle">Hybrid learning system</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button class="button button-green install-button" id="installButton" type="button">Install app</button>
+        <div class="offline-pill" title="Your brain is stored only in this browser">
+          <span class="offline-dot" aria-hidden="true"></span>
+          <span class="offline-label">LOCAL · OFFLINE</span>
+        </div>
+      </div>
+    </header>
+
+    <div id="notice" role="status" aria-live="polite"></div>
+    <div id="updateBanner" class="app-banner" role="status" aria-live="polite" hidden>
+      <div class="app-banner-copy"><strong id="updateTitle">Update ready</strong><span id="updateMessage">A new version of Seed Zero is ready to install.</span></div>
+      <div class="app-banner-actions">
+        <button class="button button-green" id="applyUpdate" type="button">Update now</button>
+        <button class="button button-quiet" id="dismissUpdate" type="button">Later</button>
+      </div>
+    </div>
+
+    <section class="stats" aria-label="Brain statistics">
+      <div class="stat"><div class="number" id="vocab">0</div><div class="label">Vocabulary</div></div>
+      <div class="stat"><div class="number" id="examples">0</div><div class="label">Associations</div></div>
+      <div class="stat"><div class="number" id="responses">0</div><div class="label">Responses</div></div>
+      <div class="stat"><div class="number" id="steps">0</div><div class="label">Training steps</div></div>
+    </section>
+
+    <div class="workspace">
+      <section class="card chat-card" aria-labelledby="chatHeading">
+        <div class="section-heading">
+          <div>
+            <h2 id="chatHeading">Conversation</h2>
+            <div class="section-subtitle">Ask something or give your brain a new example.</div>
+          </div>
+        </div>
+
+        <div id="chat" class="chat-log" role="log" aria-live="polite" aria-relevant="additions text" aria-label="Conversation history">
+          <div class="empty-state" id="emptyState">
+            <div class="empty-icon" aria-hidden="true">✳</div>
+            <strong>Your learning session starts here</strong>
+            <span>Teach a simple input and response, then ask it again to test what Seed Zero learned.</span>
+          </div>
+        </div>
+
+        <form id="askForm" class="ask-form">
+          <label class="field-label" for="query">Your message</label>
+          <div class="composer">
+            <input id="query" placeholder="Say something…" autocomplete="off" maxlength="500" aria-label="Message to Seed Zero">
+            <button class="button button-green send-button" id="sendButton" type="submit">Send <span aria-hidden="true">➤</span></button>
+          </div>
+        </form>
+
+        <div class="track" aria-hidden="true"><div id="bar"></div></div>
+        <div class="score-row">
+          <div id="score" class="small" aria-live="polite">No prediction yet</div>
+          <div class="score-hint">Match score is not a probability of correctness</div>
+        </div>
+        <div class="button-row feedback-row" aria-label="Rate the response">
+          <button class="button button-green" id="correct" type="button" disabled>✓ &nbsp;Correct</button>
+          <button class="button button-red" id="wrong" type="button" disabled>✕ &nbsp;Wrong</button>
+        </div>
+      </section>
+
+      <aside class="side-column" aria-label="Learning controls">
+        <section class="card" aria-labelledby="teachHeading">
+          <div class="card-header"><span class="heading-icon" aria-hidden="true">📚</span><h3 id="teachHeading">Teaching mode</h3></div>
+          <p class="section-subtitle">Show the brain an input and the response you want.</p>
+
+          <div class="field-group">
+            <label class="field-label" for="lessonInput">Input</label>
+            <input id="lessonInput" placeholder="Example: Hello" maxlength="500">
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="lessonOutput">Desired response</label>
+            <textarea id="lessonOutput" placeholder="Example: Hi there!" maxlength="1000"></textarea>
+          </div>
+          <button class="button button-green full" id="teach" type="button">Teach &amp; train</button>
+
+          <details class="batch-details">
+            <summary>Train multiple examples at once</summary>
+            <p class="helper batch-help">Paste one input/response pair per line, separated by <code>=&gt;</code> or a tab. Blank lines and lines starting with # are ignored. This batches examples you provide; it does not add pretrained knowledge.</p>
+            <label class="field-label" for="batchInput">Lesson pairs <span class="helper">· up to 1,000 per batch</span></label>
+            <textarea id="batchInput" rows="7" maxlength="1600000" spellcheck="false" placeholder="hello =&gt; Hi there!&#10;good morning =&gt; Good morning!&#10;what is your name? =&gt; I am Seed Zero."></textarea>
+            <div id="batchStatus" class="helper batch-status" role="status" aria-live="polite">Paste your examples above to train them together.</div>
+            <div id="batchTrack" class="track batch-track" role="progressbar" aria-label="Batch training progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><div id="batchBar"></div></div>
+            <button class="button button-quiet full" id="batchTeach" type="button">Train batch</button>
+          </details>
+        </section>
+
+        <section class="card" aria-labelledby="brainHeading">
+          <div class="card-header"><span class="heading-icon" aria-hidden="true">✳</span><h3 id="brainHeading">Brain controls</h3></div>
+          <div class="field-group">
+            <div class="range-head">
+              <label class="field-label" for="learningRate" style="margin:0">Learning rate</label>
+              <span id="lrText" class="range-value">0.08</span>
+            </div>
+            <input type="range" id="learningRate" min="0.01" max="0.30" value="0.08" step="0.01" aria-label="Learning rate">
+            <div class="helper">Higher rates learn faster but can make training less stable.</div>
+          </div>
+          <div class="button-row">
+            <button class="button button-quiet" id="practice" type="button">Practice</button>
+            <button class="button button-quiet" id="inspect" type="button" aria-expanded="false" aria-controls="memory">Inspect brain</button>
+          </div>
+          <pre id="memory" hidden></pre>
+          <details>
+            <summary>How learning works</summary>
+            <p class="helper">Exact memory handles taught prompts first. For new wording, Seed Zero compares compact sentence vectors learned on this device from your examples, blended with word and character overlap. It returns a learned answer only when the match is strong enough. Nothing is sent over the network; these vectors are not pretrained knowledge, and match scores are not probabilities of correctness.</p>
+          </details>
+        </section>
+
+        <section class="card" aria-labelledby="memoryHeading">
+          <div class="card-header"><span class="heading-icon" aria-hidden="true">▤</span><h3 id="memoryHeading">Memory management</h3></div>
+          <p class="section-subtitle">Your learned data stays in this browser unless you export it.</p>
+          <div class="button-row memory-actions">
+            <button class="button button-blue" id="backup" type="button">Export brain</button>
+            <button class="button button-quiet" id="restore" type="button">Import brain</button>
+          </div>
+          <button class="button button-blue full" id="checkAppUpdate" type="button" hidden>Check for app updates</button>
+          <input id="file" type="file" accept=".json,application/json" aria-label="Choose a brain backup file">
+          <div class="button-row">
+            <button class="button button-quiet" id="clear" type="button">Clear chat</button>
+            <button class="button button-red" id="reset" type="button">Reset brain</button>
+          </div>
+        </section>
+      </aside>
+    </div>
+
+    <footer>SEED ZERO v1.0 <span aria-hidden="true">·</span> PRIVATE BY DESIGN <span aria-hidden="true">·</span> NO ACCOUNT REQUIRED</footer>
+  </main>
+
+  <script>
+    "use strict";
+
+    const $ = id => document.getElementById(id);
+    const INPUT = 256;
+    const HIDDEN = 64;
+    const MAX_BATCH = 1000;
+    const KEY = "seed_zero_hybrid_v1";
+
+    let last = null;
+    let brain;
+    let embeddingIndex = [];
+    let embeddingRevision = 0;
+    let indexedRevision = -1;
+
+    function randomArray(size, scale) {
+      return Array.from({ length: size }, () => (Math.random() * 2 - 1) * scale);
+    }
+
+    function createBrain() {
+      return {
+        version: 1,
+        weights: Array.from({ length: HIDDEN }, () => randomArray(INPUT, 0.12)),
+        hiddenBias: Array(HIDDEN).fill(0),
+        outputs: [],
+        memory: [],
+        steps: 0,
+        rewards: 0,
+        penalties: 0,
+        lr: 0.08
+      };
+    }
+
+    function normalize(text) {
+      return text.toLowerCase().trim().replace(/\s+/g, " ");
+    }
+
+    function words(text) {
+      return normalize(text).split(/\s+/).filter(Boolean);
+    }
+
+    // Deterministic feature hashing keeps the model self-contained: no dictionary or pretrained vocabulary.
+    function hash(text) {
+      let h = 2166136261;
+      for (let i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return h >>> 0;
+    }
+
+    // Convert words and character fragments into a normalized sparse feature vector.
+    function features(text) {
+      const x = new Float64Array(INPUT);
+      const tokens = words(text);
+
+      function add(key, amount) {
+        const h = hash(key);
+        const index = h % INPUT;
+        const sign = (h & 65536) ? 1 : -1;
+        x[index] += amount * sign;
+      }
+
+      tokens.forEach((word, i) => {
+        add("w:" + word, 2);
+        const padded = "^" + word + "$";
+        for (let j = 0; j + 2 < padded.length; j++) {
+          add("c:" + padded.slice(j, j + 3), 0.5);
+        }
+        if (i > 0) add("p:" + tokens[i - 1] + "|" + word, 1);
+      });
+
+      let length = 0;
+      for (let i = 0; i < INPUT; i++) length += x[i] * x[i];
+      length = Math.sqrt(length) || 1;
+
+      const sparse = [];
+      for (let i = 0; i < INPUT; i++) {
+        if (x[i] !== 0) sparse.push([i, x[i] / length]);
+      }
+      return sparse;
+    }
+
+    function sigmoid(value) {
+      value = Math.max(-30, Math.min(30, value));
+      return 1 / (1 + Math.exp(-value));
+    }
+
+    // Neural network forward pass.
+    function hiddenLayer(x) {
+      const h = new Float64Array(HIDDEN);
+      for (let j = 0; j < HIDDEN; j++) {
+        let sum = brain.hiddenBias[j];
+        for (const [i, value] of x) sum += brain.weights[j][i] * value;
+        h[j] = Math.tanh(sum);
+      }
+      return h;
+    }
+
+    function invalidateEmbeddingIndex() {
+      embeddingRevision++;
+      indexedRevision = -1;
+      embeddingIndex = [];
+    }
+
+    // Build a small, on-device sentence embedding from the network's learned hidden layer.
+    // Cached vectors are derived from local lessons and never sent anywhere.
+    function ensureEmbeddingIndex() {
+      if (indexedRevision === embeddingRevision) return;
+      embeddingIndex = [];
+      for (const pair of brain.memory) {
+        if (pair.strength <= 0) continue;
+        const x = features(pair.input);
+        embeddingIndex.push({
+          input: pair.input,
+          output: pair.output,
+          features: x,
+          vector: hiddenLayer(x)
+        });
+      }
+      indexedRevision = embeddingRevision;
+    }
+
+    function cosineDense(left, right) {
+      let dot = 0;
+      let leftNorm = 0;
+      let rightNorm = 0;
+      for (let i = 0; i < left.length; i++) {
+        dot += left[i] * right[i];
+        leftNorm += left[i] * left[i];
+        rightNorm += right[i] * right[i];
+      }
+      if (!leftNorm || !rightNorm) return 0;
+      return Math.max(0, Math.min(1, dot / Math.sqrt(leftNorm * rightNorm)));
+    }
+
+    // Feature vectors are sparse and normalized, so their dot product is cosine similarity.
+    function cosineSparse(left, right) {
+      let i = 0;
+      let j = 0;
+      let dot = 0;
+      while (i < left.length && j < right.length) {
+        if (left[i][0] === right[j][0]) {
+          dot += left[i][1] * right[j][1];
+          i++;
+          j++;
+        } else if (left[i][0] < right[j][0]) {
+          i++;
+        } else {
+          j++;
+        }
+      }
+      return Math.max(0, Math.min(1, dot));
+    }
+
+    function outputScore(node, h) {
+      let sum = node.bias;
+      for (let j = 0; j < HIDDEN; j++) sum += node.weights[j] * h[j];
+      return sigmoid(sum);
+    }
+
+    function getOutput(text) {
+      let index = brain.outputs.findIndex(o => o.text === text);
+      if (index === -1) {
+        index = brain.outputs.length;
+        brain.outputs.push({ text, weights: randomArray(HIDDEN, 0.12), bias: -0.8 });
+      }
+      return index;
+    }
+
+    // Backpropagation with binary cross-entropy; each response is scored independently.
+    function trainOne(text, index, target) {
+      const node = brain.outputs[index];
+      if (!node) return;
+
+      const x = features(text);
+      const h = hiddenLayer(x);
+      const predicted = outputScore(node, h);
+      const error = predicted - target;
+      const lr = brain.lr;
+
+      for (let j = 0; j < HIDDEN; j++) {
+        const oldWeight = node.weights[j];
+        const hiddenError = error * oldWeight * (1 - h[j] * h[j]);
+        node.weights[j] -= lr * error * h[j];
+        for (const [i, value] of x) brain.weights[j][i] -= lr * hiddenError * value;
+        brain.hiddenBias[j] -= lr * hiddenError;
+      }
+      node.bias -= lr * error;
+      brain.steps++;
+    }
+
+    // Learn positive examples and sample competing responses as negatives.
+    function trainPair(pair) {
+      const target = pair.strength > 0 ? 1 : 0;
+      trainOne(pair.input, pair.output, target);
+      if (!target || brain.outputs.length < 2) return;
+
+      const other = Math.floor(Math.random() * brain.outputs.length);
+      if (other === pair.output) return;
+
+      const alsoCorrect = brain.memory.some(m =>
+        m.input === pair.input && m.output === other && m.strength > 0
+      );
+      if (!alsoCorrect) trainOne(pair.input, other, 0);
+    }
+
+    // Experience replay reduces forgetting.
+    function replay(count) {
+      if (!brain.memory.length) return;
+      for (let i = 0; i < count; i++) {
+        const index = Math.floor(Math.random() * brain.memory.length);
+        trainPair(brain.memory[index]);
+      }
+    }
+
+    function learn(input, output, persist = true) {
+      input = normalize(input);
+      output = output.trim();
+      if (!input || !output) return false;
+
+      const index = getOutput(output);
+      let pair = brain.memory.find(m => m.input === input && m.output === index);
+      if (!pair) {
+        pair = { input, output: index, strength: 0 };
+        brain.memory.push(pair);
+      }
+
+      // Prefer the newest demonstrated answer for this exact input.
+      for (const memory of brain.memory) {
+        if (memory.input === input && memory.output !== index && memory.strength > 0) {
+          memory.strength = -1;
+          for (let i = 0; i < 5; i++) trainPair(memory);
+        }
+      }
+
+      pair.strength = Math.max(1, pair.strength + 1);
+      for (let i = 0; i < 30; i++) trainPair(pair);
+      replay(12);
+      invalidateEmbeddingIndex();
+      if (persist) save();
+      return true;
+    }
+
+    function parseBatch(text) {
+      const lessons = [];
+      let skipped = 0;
+
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+
+        const arrow = line.indexOf("=>");
+        const tab = line.indexOf("\t");
+        const useArrow = arrow !== -1 && (tab === -1 || arrow < tab);
+        const separator = useArrow ? arrow : tab;
+        const separatorLength = useArrow ? 2 : 1;
+        if (separator === -1) {
+          skipped++;
+          continue;
+        }
+
+        const input = line.slice(0, separator).trim();
+        const output = line.slice(separator + separatorLength).trim();
+        if (!input || !output || input.length > 500 || output.length > 1000) {
+          skipped++;
+          continue;
+        }
+        lessons.push({ input, output });
+      }
+
+      return { lessons, skipped };
+    }
+
+    // Exact memory wins; otherwise return a nearby learned example only when the local match is strong.
+    function predict(text) {
+      const input = normalize(text);
+      if (!brain.outputs.length) return null;
+
+      const known = brain.memory
+        .filter(m => m.input === input && m.strength > 0)
+        .sort((a, b) => b.strength - a.strength);
+      const x = features(input);
+      const h = hiddenLayer(x);
+
+      if (known.length) {
+        return { input, index: known[0].output, source: "Exact memory", score: 1 };
+      }
+
+      const rejected = new Set(brain.memory
+        .filter(m => m.input === input && m.strength <= 0)
+        .map(m => m.output));
+
+      ensureEmbeddingIndex();
+      let semanticBest = null;
+      for (const example of embeddingIndex) {
+        if (rejected.has(example.output)) continue;
+        const embeddingMatch = cosineDense(h, example.vector);
+        const lexicalMatch = cosineSparse(x, example.features);
+        const score = embeddingMatch * 0.65 + lexicalMatch * 0.35;
+        if (!semanticBest || score > semanticBest.score) {
+          semanticBest = {
+            input,
+            index: example.output,
+            source: "Semantic match",
+            matchedInput: example.input,
+            score
+          };
+        }
+      }
+
+      if (!semanticBest || semanticBest.score < 0.58) return null;
+      return semanticBest;
+    }
+
+    // Feedback learning.
+    function feedback(correct) {
+      if (!last) return;
+      let pair = brain.memory.find(m => m.input === last.input && m.output === last.index);
+      if (!pair) {
+        pair = { input: last.input, output: last.index, strength: 0 };
+        brain.memory.push(pair);
+      }
+
+      if (correct) {
+        pair.strength = Math.max(1, pair.strength + 1);
+        brain.rewards++;
+        system("Positive feedback recorded.");
+      } else {
+        pair.strength = -1;
+        brain.penalties++;
+        system("Response rejected. Teach a better answer.");
+      }
+
+      for (let i = 0; i < 20; i++) trainPair(pair);
+      replay(8);
+      invalidateEmbeddingIndex();
+      last = null;
+      feedbackButtons(false);
+      save();
+    }
+
+    function feedbackButtons(enabled) {
+      $("correct").disabled = !enabled;
+      $("wrong").disabled = !enabled;
+    }
+
+    // Interface.
+    function bubble(text, type) {
+      const emptyState = $("emptyState");
+      if (emptyState) emptyState.remove();
+      const div = document.createElement("div");
+      div.className = "bubble " + type;
+      div.textContent = text;
+      $("chat").appendChild(div);
+      $("chat").scrollTop = $("chat").scrollHeight;
+    }
+
+    function system(text) {
+      bubble(text, "system");
+    }
+
+    function ask(text) {
+      if (!text.trim()) return;
+      bubble(text, "user");
+      $("lessonInput").value = text;
+      $("lessonOutput").value = "";
+      last = predict(text);
+
+      if (!last) {
+        bubble("???", "ai");
+        $("score").textContent = "No sufficiently strong prediction. Teach a response.";
+        $("bar").style.width = "0%";
+        feedbackButtons(false);
+        return;
+      }
+
+      const response = brain.outputs[last.index];
+      bubble(response.text, "ai");
+      const percentage = Math.round(last.score * 100);
+      $("score").textContent = last.source + " · Match score: " + percentage + "%";
+      $("bar").style.width = Math.max(0, Math.min(100, percentage)) + "%";
+      feedbackButtons(true);
+    }
+
+    function updateStats() {
+      const vocab = new Set();
+      brain.memory.forEach(m => words(m.input).forEach(w => vocab.add(w)));
+      brain.outputs.forEach(o => words(o.text).forEach(w => vocab.add(w)));
+      $("vocab").textContent = vocab.size.toLocaleString();
+      $("examples").textContent = brain.memory.length.toLocaleString();
+      $("responses").textContent = brain.outputs.length.toLocaleString();
+      $("steps").textContent = brain.steps.toLocaleString();
+      $("learningRate").value = brain.lr;
+      $("lrText").textContent = brain.lr.toFixed(2);
+    }
+
+    function inspect() {
+      let text =
+        "SEED ZERO — BRAIN REPORT\n\n" +
+        "Input neurons: " + INPUT +
+        "\nHidden neurons: " + HIDDEN +
+        "\nOutput neurons: " + brain.outputs.length +
+        "\nSemantic retrieval: On-device learned vectors" +
+        "\nTraining steps: " + brain.steps +
+        "\nPositive feedback: " + brain.rewards +
+        "\nNegative feedback: " + brain.penalties +
+        "\nLearning rate: " + brain.lr.toFixed(2) +
+        "\n\nLEARNED ASSOCIATIONS\n\n";
+
+      if (!brain.memory.length) text += "No training examples.";
+      brain.memory.forEach(m => {
+        const response = brain.outputs[m.output];
+        text += m.input + "\n→ " + (response ? response.text : "[missing response]") +
+          "\nStrength: " + m.strength + (m.strength <= 0 ? " (Rejected)" : "") + "\n\n";
+      });
+      $("memory").textContent = text;
+    }
+
+    // Persistence and validation.
+    function validBrain(b) {
+      const finite = value => Number.isFinite(value) && Math.abs(value) < 1000000;
+      const vector = (a, size) => Array.isArray(a) && a.length === size && a.every(finite);
+      const counter = n => Number.isSafeInteger(n) && n >= 0;
+
+      return Boolean(b &&
+        b.version === 1 &&
+        Array.isArray(b.weights) && b.weights.length === HIDDEN && b.weights.every(w => vector(w, INPUT)) &&
+        vector(b.hiddenBias, HIDDEN) &&
+        Array.isArray(b.outputs) && b.outputs.length <= 10000 &&
+        b.outputs.every(o => o && typeof o.text === "string" && o.text.length <= 1000 && vector(o.weights, HIDDEN) && finite(o.bias)) &&
+        Array.isArray(b.memory) && b.memory.length <= 50000 &&
+        b.memory.every(m => m && typeof m.input === "string" && m.input.length <= 500 && counter(m.output) && m.output < b.outputs.length && Number.isSafeInteger(m.strength)) &&
+        counter(b.steps) && counter(b.rewards) && counter(b.penalties) &&
+        finite(b.lr) && b.lr >= 0.01 && b.lr <= 0.30
+      );
+    }
+
+    function save() {
+      try {
+        localStorage.setItem(KEY, JSON.stringify(brain));
+        $("notice").textContent = "";
+      } catch (error) {
+        $("notice").textContent = "Automatic storage is unavailable or full. Export your brain to keep a backup.";
+      }
+      updateStats();
+      if (!$("memory").hidden) inspect();
+    }
+
+    function load() {
+      try {
+        const saved = localStorage.getItem(KEY);
+        if (saved) {
+          const data = JSON.parse(saved);
+          if (validBrain(data)) {
+            brain = data;
+            return;
+          }
+          $("notice").textContent = "Saved brain is invalid. Restore a backup if available.";
+        }
+      } catch (error) {
+        $("notice").textContent = "Could not load local storage. Use manual backups.";
+      }
+      brain = createBrain();
+    }
+
+    function exportBrain() {
+      const blob = new Blob([JSON.stringify(brain)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "SEED-ZERO-" + Date.now() + ".json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      system("Export requested. Check your Downloads folder.");
+    }
+
+    function clearChat() {
+      $("chat").replaceChildren();
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.id = "emptyState";
+      empty.innerHTML = '<div class="empty-icon" aria-hidden="true">✳</div><strong>Your learning session starts here</strong><span>Teach a simple input and response, then ask it again to test what Seed Zero learned.</span>';
+      $("chat").appendChild(empty);
+      $("score").textContent = "No prediction yet";
+      $("bar").style.width = "0%";
+      last = null;
+      feedbackButtons(false);
+    }
+
+    async function setupPWA() {
+      const installButton = $("installButton");
+      const updateBanner = $("updateBanner");
+      let installPrompt = null;
+      let registration = null;
+      let updateDismissed = false;
+
+      const isInstalled = () =>
+        (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
+        navigator.standalone === true;
+      const isAppleMobile = /iPhone|iPad|iPod/i.test(navigator.userAgent || "") ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+      const capacitor = window.Capacitor;
+      const nativePlatform = Boolean(capacitor && capacitor.isNativePlatform && capacitor.isNativePlatform());
+
+      if (nativePlatform) {
+        installButton.hidden = true;
+        const updateButton = $("checkAppUpdate");
+        updateButton.hidden = false;
+
+        if (capacitor.getPlatform() !== "android" || typeof capacitor.registerPlugin !== "function") {
+          updateButton.disabled = true;
+          updateButton.textContent = "Android app updates only";
+          return;
+        }
+
+        const updater = capacitor.registerPlugin("AppUpdater");
+        const applyButton = $("applyUpdate");
+        let updateAvailable = false;
+
+        const checkNativeUpdate = async (announceResult = false) => {
+          updateButton.disabled = true;
+          updateButton.textContent = "Checking…";
+          try {
+            const info = await updater.checkForUpdate();
+            updateAvailable = Boolean(info.updateAvailable);
+            if (updateAvailable) {
+              const version = info.latestVersionName || String(info.latestVersionCode);
+              $("updateTitle").textContent = "Version " + version + " is available";
+              $("updateMessage").textContent = "Download the signed update. Android will ask you to confirm installation.";
+              applyButton.textContent = "Download & install";
+              applyButton.disabled = false;
+              updateBanner.hidden = false;
+            } else {
+              updateBanner.hidden = true;
+              if (announceResult) system("Seed Zero is up to date.");
+            }
+          } catch (error) {
+            if (announceResult) system(error && error.message ? error.message : "Could not check for app updates.");
+          } finally {
+            updateButton.disabled = false;
+            updateButton.textContent = "Check for app updates";
+          }
+        };
+
+        updateButton.addEventListener("click", () => checkNativeUpdate(true));
+        applyButton.addEventListener("click", async () => {
+          if (!updateAvailable) return;
+          applyButton.disabled = true;
+          applyButton.textContent = "Downloading…";
+          try {
+            await updater.downloadAndInstall();
+            system("Android's installer opened. Confirm the update there to finish installing.");
+          } catch (error) {
+            const message = error && error.message ? error.message : "Could not install the app update.";
+            if (error && error.code === "INSTALL_PERMISSION_REQUIRED") {
+              system("Android settings opened. Allow installs from Seed Zero, return here, then tap Download & install again.");
+            } else {
+              system(message);
+            }
+          } finally {
+            applyButton.disabled = false;
+            applyButton.textContent = "Download & install";
+          }
+        });
+        $("dismissUpdate").addEventListener("click", () => { updateBanner.hidden = true; });
+        checkNativeUpdate(false);
+        return;
+      }
+
+      if (isInstalled()) installButton.hidden = true;
+
+      window.addEventListener("beforeinstallprompt", event => {
+        event.preventDefault();
+        installPrompt = event;
+        installButton.hidden = false;
+      });
+
+      window.addEventListener("appinstalled", () => {
+        installPrompt = null;
+        installButton.hidden = true;
+        system("Seed Zero is installed. You can open it from your home screen or apps list.");
+      });
+
+      installButton.addEventListener("click", async () => {
+        if (isInstalled()) {
+          system("Seed Zero is already installed.");
+          return;
+        }
+        if (!installPrompt) {
+          const instructions = isAppleMobile
+            ? "On iPhone or iPad, open this page in Safari, tap Share, then choose Add to Home Screen."
+            : "Open your browser menu and choose Install app or Add to Home Screen.";
+          system(instructions + " This app must be hosted securely over HTTPS to install and update.");
+          return;
+        }
+
+        const promptEvent = installPrompt;
+        installPrompt = null;
+        try {
+          promptEvent.prompt();
+          const choice = await promptEvent.userChoice;
+          if (choice && choice.outcome === "accepted") installButton.hidden = true;
+        } catch (error) {
+          system("Use your browser menu to install Seed Zero.");
+        }
+      });
+
+      if (!("serviceWorker" in navigator)) return;
+
+      const controlledAtStart = Boolean(navigator.serviceWorker.controller);
+      let reloading = false;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (controlledAtStart && !reloading) {
+          reloading = true;
+          window.location.reload();
+        }
+      });
+
+      $("applyUpdate").addEventListener("click", () => {
+        if (!registration || !registration.waiting) return;
+        $("applyUpdate").disabled = true;
+        $("applyUpdate").textContent = "Updating…";
+        registration.waiting.postMessage({ type: "SKIP_WAITING" });
+      });
+
+      $("dismissUpdate").addEventListener("click", () => {
+        updateDismissed = true;
+        updateBanner.hidden = true;
+      });
+
+      try {
+        registration = await navigator.serviceWorker.register("./sw.js", {
+          scope: "./",
+          updateViaCache: "none"
+        });
+
+        const showUpdateIfWaiting = () => {
+          if (registration.waiting && navigator.serviceWorker.controller && !updateDismissed) {
+            updateBanner.hidden = false;
+          }
+        };
+
+        showUpdateIfWaiting();
+        registration.addEventListener("updatefound", () => {
+          const installing = registration.installing;
+          if (!installing) return;
+          installing.addEventListener("statechange", () => {
+            if (installing.state === "installed") showUpdateIfWaiting();
+          });
+        });
+
+        const checkForUpdates = () => {
+          if (document.visibilityState === "visible") registration.update().catch(() => {});
+        };
+        window.setInterval(checkForUpdates, 60 * 60 * 1000);
+        window.addEventListener("focus", checkForUpdates);
+        document.addEventListener("visibilitychange", checkForUpdates);
+      } catch (error) {
+        // Service workers need HTTPS (or localhost); the page remains usable without one.
+      }
+    }
+
+    async function trainBatch() {
+      if ($("batchTeach").disabled) return;
+      const parsed = parseBatch($("batchInput").value);
+      const lessons = parsed.lessons;
+
+      if (!lessons.length) {
+        $("batchStatus").textContent = "No valid pairs found. Use input => response, or a tab between each pair.";
+        return;
+      }
+      if (lessons.length > MAX_BATCH) {
+        $("batchStatus").textContent = "This batch has " + lessons.length.toLocaleString() + " valid pairs. Split it into batches of " + MAX_BATCH.toLocaleString() + " or fewer.";
+        return;
+      }
+
+      const button = $("batchTeach");
+      const progress = $("batchTrack");
+      const progressBar = $("batchBar");
+      const controls = ["query", "sendButton", "lessonInput", "lessonOutput", "teach", "correct", "wrong", "practice", "inspect", "learningRate", "backup", "restore", "file", "clear", "reset", "batchInput"]
+        .map(id => $(id));
+      const wasDisabled = controls.map(control => control.disabled);
+      controls.forEach(control => { control.disabled = true; });
+      button.disabled = true;
+      button.textContent = "Training…";
+      button.setAttribute("aria-busy", "true");
+      progress.hidden = false;
+      progressBar.style.width = "0%";
+      progress.setAttribute("aria-valuenow", "0");
+      $("batchStatus").textContent = "Training 0 of " + lessons.length.toLocaleString() + " examples…";
+      last = null;
+      feedbackButtons(false);
+      $("score").textContent = "Batch training in progress…";
+      $("bar").style.width = "0%";
+
+      let completed = 0;
+      try {
+        for (let i = 0; i < lessons.length; i++) {
+          learn(lessons[i].input, lessons[i].output, false);
+          completed++;
+
+          if (completed % 10 === 0 || i === lessons.length - 1) {
+            const percentage = Math.round(completed / lessons.length * 100);
+            progressBar.style.width = percentage + "%";
+            progress.setAttribute("aria-valuenow", String(percentage));
+            $("batchStatus").textContent = "Training " + completed.toLocaleString() + " of " + lessons.length.toLocaleString() + " examples…";
+            if (completed % 50 === 0) save();
+            await new Promise(resolve => setTimeout(resolve, 0));
+          }
+        }
+
+        save();
+        $("score").textContent = "Batch trained. Ask something to test the updated brain.";
+        const skippedNote = parsed.skipped ? " · " + parsed.skipped.toLocaleString() + " malformed line(s) skipped" : "";
+        $("batchStatus").textContent = "Done: " + completed.toLocaleString() + " examples trained" + skippedNote + ".";
+        system("Batch training complete: " + completed.toLocaleString() + " examples learned.");
+      } catch (error) {
+        save();
+        $("score").textContent = "Batch stopped. Completed examples were saved.";
+        $("batchStatus").textContent = "Training stopped after " + completed.toLocaleString() + " of " + lessons.length.toLocaleString() + " examples. Completed examples were saved.";
+        system("Batch training stopped. Completed examples were saved.");
+      } finally {
+        controls.forEach((control, index) => { control.disabled = wasDisabled[index]; });
+        last = null;
+        feedbackButtons(false);
+        button.disabled = false;
+        button.textContent = "Train batch";
+        button.setAttribute("aria-busy", "false");
+      }
+    }
+
+    // Controls.
+    $("askForm").addEventListener("submit", event => {
+      event.preventDefault();
+      const text = $("query").value.trim();
+      $("query").value = "";
+      ask(text);
+    });
+
+    $("teach").addEventListener("click", () => {
+      const input = $("lessonInput").value.trim();
+      const output = $("lessonOutput").value.trim();
+      if (!input || !output) {
+        system("Enter both the input and desired response.");
+        return;
+      }
+      learn(input, output);
+      system("Training example learned.");
+      $("lessonOutput").value = "";
+      $("score").textContent = "Lesson trained. Ask the same thing to test it.";
+      $("bar").style.width = "0%";
+      last = null;
+      feedbackButtons(false);
+    });
+
+    $("batchTeach").addEventListener("click", trainBatch);
+    $("correct").addEventListener("click", () => feedback(true));
+    $("wrong").addEventListener("click", () => feedback(false));
+
+    $("practice").addEventListener("click", () => {
+      if (!brain.memory.length) {
+        system("No lessons to practice.");
+        return;
+      }
+      replay(100);
+      invalidateEmbeddingIndex();
+      save();
+      system("Reviewed 100 randomly selected lessons.");
+    });
+
+    $("inspect").addEventListener("click", () => {
+      const memory = $("memory");
+      memory.hidden = !memory.hidden;
+      $("inspect").setAttribute("aria-expanded", String(!memory.hidden));
+      if (!memory.hidden) inspect();
+    });
+
+    $("learningRate").addEventListener("input", event => {
+      brain.lr = Number(event.target.value);
+      $("lrText").textContent = brain.lr.toFixed(2);
+    });
+    $("learningRate").addEventListener("change", save);
+
+    $("backup").addEventListener("click", exportBrain);
+    $("restore").addEventListener("click", () => $("file").click());
+
+    $("file").addEventListener("change", function () {
+      const file = this.files[0];
+      if (!file) return;
+      this.value = "";
+      if (file.size > 20 * 1024 * 1024) {
+        system("Backup file is too large.");
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const data = JSON.parse(reader.result);
+          if (!validBrain(data)) throw new Error("Invalid brain");
+          if (!confirm("Replace the current brain with this backup?")) return;
+          brain = data;
+          invalidateEmbeddingIndex();
+          clearChat();
+          save();
+          system("Brain restored.");
+        } catch (error) {
+          system("Invalid or damaged backup.");
+        }
+      };
+      reader.onerror = () => system("Cannot read backup.");
+      reader.readAsText(file);
+    });
+
+    $("clear").addEventListener("click", clearChat);
+    $("reset").addEventListener("click", () => {
+      if (!confirm("Erase all learned knowledge and weights?")) return;
+      if (!confirm("This is permanent without a backup. Continue?")) return;
+      brain = createBrain();
+      invalidateEmbeddingIndex();
+      clearChat();
+      save();
+      system("New untrained brain initialized.");
+    });
+
+    load();
+    invalidateEmbeddingIndex();
+    updateStats();
+    system(brain.memory.length ? "Saved brain loaded." : "Untrained brain initialized. Awaiting first lesson.");
+    setupPWA();
+  </script>
+</body>
+</html>

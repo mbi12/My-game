@@ -1,0 +1,17 @@
+# Node and generated web bundle
+node_modules/
+www/
+
+# Android/Gradle build outputs and local SDK config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/signing.env
+android/.idea/
+
+# Signing material must never be committed
+*.jks
+*.keystore
+*.p12
+*.pem
