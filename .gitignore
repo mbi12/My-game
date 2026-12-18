@@ -8,6 +8,7 @@ android/build/
 android/app/build/
 android/local.properties
 android/signing.env
+android/actions-secrets-manual.txt
 android/.idea/
 
 # Signing material must never be committed
