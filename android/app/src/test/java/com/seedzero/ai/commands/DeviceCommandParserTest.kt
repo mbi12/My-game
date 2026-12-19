@@ -126,7 +126,7 @@ class DeviceCommandParserTest {
 
     @Test
     fun quotedOrHypotheticalCommandsNeverExecute() {
-        assertNull(DeviceCommandParser.parse("\\"open camera\\""))
+        assertNull(DeviceCommandParser.parse("\"open camera\""))
         assertNull(DeviceCommandParser.parse("Please say 'turn on flashlight'"))
         assertNull(DeviceCommandParser.parse("What if I open Facebook?"))
         assertNull(DeviceCommandParser.parse("Should I set volume to 50%?"))

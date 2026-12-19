@@ -69,8 +69,8 @@ class OfflineRouterTest {
 
     @Test
     fun quotedCommandTextDoesNotConfirmOrExecute() {
-        assertFalse(TextNormalizer.isAffirmative("\\"yes\\""))
+        assertFalse(TextNormalizer.isAffirmative("\"yes\""))
         assertFalse(TextNormalizer.isEmergencyStop("'stop generation'"))
-        assertTrue(TextNormalizer.isHypotheticalOrNegative("Please say \\\"open camera\\\""))
+        assertTrue(TextNormalizer.isHypotheticalOrNegative("Please say \"open camera\""))
     }
 }
