@@ -99,10 +99,15 @@ jobs:
           export APK_SHA256
           python3 - <<'PY'
           import json, os
+          repository = os.environ['GITHUB_REPOSITORY']
+          if os.environ.get('GITHUB_REF_TYPE') == 'tag':
+              apk_url = f"https://github.com/{repository}/releases/download/{os.environ['GITHUB_REF_NAME']}/seed-zero.apk"
+          else:
+              apk_url = f"https://github.com/{repository}/releases/latest/download/seed-zero.apk"
           manifest = {
               'versionCode': int(os.environ['VERSION_CODE']),
               'versionName': os.environ['VERSION_NAME'],
-              'apkUrl': f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/latest/download/seed-zero.apk",
+              'apkUrl': apk_url,
               'sha256': os.environ['APK_SHA256'],
               'releaseNotes': 'See the release notes on GitHub.'
           }
