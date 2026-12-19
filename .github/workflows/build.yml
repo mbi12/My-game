@@ -114,10 +114,16 @@ jobs:
           import shlex
           from pathlib import Path
 
+          def fail(message):
+              detail = str(message)[:1_500]
+              escaped = detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title=NOVA native compile verification::{escaped}")
+              raise SystemExit(detail)
+
           root = Path("android/app/.cxx")
           databases = list(root.rglob("compile_commands.json"))
           if not databases:
-              raise SystemExit("CMake did not export compile_commands.json; native flags cannot be verified.")
+              fail("CMake did not export compile_commands.json; native flags cannot be verified.")
           by_variant = {
               "debug": {"llama.cpp": [], "ggml": []},
               "release": {"llama.cpp": [], "ggml": []},
@@ -143,13 +149,13 @@ jobs:
               tokenized = {}
               for group_name, commands in groups.items():
                   if not commands:
-                      raise SystemExit(f"No {group_name} compile commands were found for the {variant} APK variant.")
+                      fail(f"No {group_name} compile commands were found for {variant}; compile databases: {[str(path) for path in databases]}")
                   parsed = []
                   for source, command in commands:
                       try:
                           tokens = shlex.split(command)
                       except ValueError as error:
-                          raise SystemExit(f"Could not parse compiler command for {source}: {error}")
+                          fail(f"Could not parse compiler command for {source}: {error}")
                       optimization_flags = [token for token in tokens if re.fullmatch(r"-O(?:[0-3]|s|z|g|fast)", token)]
                       parsed.append((source, command, tokens, optimization_flags))
                   tokenized[group_name] = parsed
@@ -157,10 +163,10 @@ jobs:
                                  if "-DNDEBUG" not in tokens or not flags or flags[-1] != "-O3"]
                   if unoptimized:
                       source, command, flags = unoptimized[0]
-                      raise SystemExit(f"{len(unoptimized)} {group_name} commands in {variant} are not Release -O3 -DNDEBUG; example {source}: flags={flags}; command={command}")
+                      fail(f"{len(unoptimized)} {group_name} commands in {variant} are not Release -O3 -DNDEBUG; example {source}: flags={flags}; command={command}")
                   print(f"{variant} {group_name}: all {len(parsed)} compile commands end in -O3 and define -DNDEBUG.")
               if not any("-march=armv8-a" in tokens for _, _, tokens, _ in tokenized["ggml"]):
-                  raise SystemExit(f"The {variant} ggml commands lack the safe -march=armv8-a baseline.")
+                  fail(f"The {variant} ggml commands lack -march=armv8-a; inspected {len(tokenized['ggml'])} ggml compiler commands.")
           print("Verified every llama.cpp and ggml command separately for debug and release APK variants, with the safe ARMv8-A target.")
           PY
 
