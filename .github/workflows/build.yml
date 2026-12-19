@@ -125,6 +125,45 @@ jobs:
           fi
           exit "$BUILD_STATUS"
 
+      - name: Summarize JVM test and androidTest compilation results
+        working-directory: android
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+
+          total = failures = errors = skipped = 0
+          suites = []
+          for path in sorted(glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')):
+              root = ET.parse(path).getroot()
+              tests = int(root.get('tests', 0))
+              fail = int(root.get('failures', 0))
+              err = int(root.get('errors', 0))
+              skip = int(root.get('skipped', 0))
+              total += tests; failures += fail; errors += err; skipped += skip
+              suites.append((root.get('name'), tests, fail, err, skip))
+
+          print("JVM unit test suites:")
+          for name, tests, fail, err, skip in suites:
+              print(f"  {name}: {tests} tests, {fail} failures, {err} errors, {skip} skipped")
+          if total == 0:
+              raise SystemExit('No JVM unit test results were produced.')
+          print(f"JVM TEST TOTALS: total={total} passed={total - failures - errors - skipped} failures={failures} errors={errors} skipped={skipped}")
+
+          classes = []
+          for base in ('app/build/tmp/kotlin-classes/debugAndroidTest',
+                       'app/build/intermediates/javac/debugAndroidTest'):
+              for dirpath, _, files in os.walk(base):
+                  for name in files:
+                      if name.endswith('.class') and '$' not in name:
+                          classes.append(os.path.join(dirpath, name))
+          print("androidTest classes COMPILED (never executed: no emulator or device is attached to CI):")
+          for path in sorted(classes):
+              print(f"  {path}")
+          if not classes:
+              raise SystemExit('No androidTest classes were compiled.')
+          PY
+
       - name: Verify optimized llama.cpp and ggml compiler commands
         run: |
           set -euo pipefail
@@ -240,7 +279,7 @@ jobs:
       - name: Upload debug APK
         uses: actions/upload-artifact@v7
         with:
-          name: NOVA-V4.2-Debug-APK
+          name: NOVA-V5.0.0-alpha01-Debug-APK
           path: dist/debug/
           if-no-files-found: error
           retention-days: 30
@@ -249,7 +288,7 @@ jobs:
         if: env.NOVA_RELEASE_SIGNED == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: NOVA-V4.2-Release-APK
+          name: NOVA-V5.0.0-alpha01-Release-APK
           path: dist/release/
           if-no-files-found: error
           retention-days: 30
@@ -258,7 +297,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: NOVA-V4.2-Test-Reports
+          name: NOVA-V5.0.0-alpha01-Test-Reports
           path: |
             android/app/build/reports/tests/
             android/app/build/test-results/
