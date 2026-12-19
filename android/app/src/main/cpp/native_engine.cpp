@@ -248,7 +248,7 @@ Java_com_seedzero_ai_ai_LlamaEngine_nativeGenerate(
 
         for (int i = 0; i < limit; ++i) {
             if (stopped.load()) return 1;
-            const llama_token token = llama_sampler_sample(sampler.get(), context.get(), -1);
+            llama_token token = llama_sampler_sample(sampler.get(), context.get(), -1);
             if (llama_vocab_is_eog(vocab, token)) break;
 
             std::vector<char> piece(256);
