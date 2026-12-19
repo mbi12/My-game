@@ -14,7 +14,8 @@ class OfflineSpeechInput(
     private val context: Context,
     private val onPartial: (String) -> Unit,
     private val onResult: (String) -> Unit,
-    private val onStatus: (String) -> Unit
+    private val onStatus: (String) -> Unit,
+    private val onStopped: () -> Unit
 ) : RecognitionListener {
     private var recognizer: SpeechRecognizer? = null
 
@@ -44,25 +45,33 @@ class OfflineSpeechInput(
             onStatus("Listening with Android's on-device speech recognizer. NOVA does not save audio.")
             recognizer?.startListening(intent)
             true
-        } catch (error: SecurityException) {
+        } catch (_: SecurityException) {
+            destroyRecognizer()
             onStatus("Android denied microphone access.")
+            onStopped()
             false
         } catch (error: Exception) {
+            destroyRecognizer()
             onStatus(error.message ?: "Could not start the on-device speech recognizer.")
+            onStopped()
             false
         }
     }
 
     fun stop() {
-        try { recognizer?.stopListening() } catch (_: Exception) { onStatus("Speech input stopped.") }
+        try { recognizer?.stopListening() } catch (_: Exception) { onStatus("Speech input stopped."); onStopped() }
     }
 
     fun cancel() {
         try { recognizer?.cancel() } catch (_: Exception) { }
+        destroyRecognizer()
         onStatus("Speech input cancelled.")
+        onStopped()
     }
 
-    fun release() {
+    fun release() = destroyRecognizer().also { onStopped() }
+
+    private fun destroyRecognizer() {
         try { recognizer?.destroy() } catch (_: Exception) { }
         recognizer = null
     }
@@ -85,6 +94,8 @@ class OfflineSpeechInput(
             else -> "On-device speech recognition stopped (code $error)."
         }
         onStatus(message)
+        destroyRecognizer()
+        onStopped()
     }
     override fun onResults(results: Bundle?) {
         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
@@ -92,6 +103,8 @@ class OfflineSpeechInput(
             onResult(text)
             onStatus("Speech recognized on device. Review the text before sending.")
         } else onStatus("No speech was recognized. Try again.")
+        destroyRecognizer()
+        onStopped()
     }
     override fun onPartialResults(partialResults: Bundle?) {
         partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let(onPartial)

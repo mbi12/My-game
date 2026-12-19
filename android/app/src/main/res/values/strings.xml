@@ -2,6 +2,8 @@
 <resources>
     <string name="app_name">NOVA</string>
     <string name="title_activity_main">NOVA · SEED ZERO</string>
+    <string name="nova_accessibility_service_name">NOVA on-demand screen actions</string>
+    <string name="nova_accessibility_service_description">Optional local screen reading and exact-label clicks. NOVA ignores accessibility events and inspects a screen only for a user-confirmed request.</string>
     <string name="package_name">com.seedzero.ai</string>
     <string name="custom_url_scheme">com.seedzero.ai</string>
 </resources>

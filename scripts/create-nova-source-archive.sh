@@ -14,9 +14,11 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/nova-source"
 FILES=(
+  .github/workflows/build.yml
   README.md
   docs/NOVA-BUILD.md
   docs/NOVA-V4.1-VALIDATION.md
+  docs/NOVA-V4.2-VALIDATION.md
   scripts/prepare-android-ai-engine.sh
   scripts/create-nova-source-archive.sh
   android/app/build.gradle

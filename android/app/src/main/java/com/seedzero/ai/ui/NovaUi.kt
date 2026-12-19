@@ -3,6 +3,7 @@ package com.seedzero.ai.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,12 +15,15 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -48,6 +52,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -74,6 +79,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,6 +87,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -93,6 +105,9 @@ import com.seedzero.ai.MainUiState
 import com.seedzero.ai.MainViewModel
 import com.seedzero.ai.ai.ModelInfo
 import com.seedzero.ai.commands.DeviceSnapshot
+import com.seedzero.ai.commands.ExecutionMode
+import com.seedzero.ai.commands.AppResolver
+import com.seedzero.ai.commands.ManagedFile
 import com.seedzero.ai.data.AppSettings
 import com.seedzero.ai.data.ChatMessage
 import com.seedzero.ai.data.Conversation
@@ -140,18 +155,30 @@ fun NovaApp(
     viewModel: MainViewModel,
     onPickModel: () -> Unit,
     onPickDocument: () -> Unit,
+    onPickFolder: () -> Unit,
     onPickLegacy: () -> Unit,
+    onPickSpeechModel: () -> Unit,
     onRequestDevicePermission: (String) -> Unit,
     speechText: String,
     speechStatus: String,
     speechListening: Boolean,
     onToggleSpeech: () -> Unit,
+    onStartSpeechHold: () -> Unit,
+    onStopSpeechHold: () -> Unit,
+    onCancelSpeech: () -> Unit,
     onConsumeSpeech: () -> Unit,
     onSpeak: (String) -> Unit,
     onStopSpeaking: () -> Unit,
     speechOutputAvailable: Boolean
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    LaunchedEffect(state.actionPermission, state.actionConfirmationRequired) {
+        val permission = state.actionPermission
+        if (permission != null && !state.actionConfirmationRequired) onRequestDevicePermission(permission)
+    }
+    LaunchedEffect(state.screen, state.settings.speechEnabled) {
+        if (state.screen != AppScreen.CHAT || !state.settings.speechEnabled) onCancelSpeech()
+    }
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmDeleteModel by remember { mutableStateOf(false) }
     var clearHistoryConfirm by remember { mutableStateOf(false) }
@@ -182,6 +209,7 @@ fun NovaApp(
                                     AppScreen.HISTORY to "Conversation history",
                                     AppScreen.MEMORY to "Memories",
                                     AppScreen.DOCUMENTS to "Documents",
+                                    AppScreen.FILES to "Files",
                                     AppScreen.ROUTINES to "Routines",
                                     AppScreen.DEVICE to "Device status",
                                     AppScreen.MODELS to "Models",
@@ -245,9 +273,12 @@ fun NovaApp(
                             onFeedback = viewModel::setFeedback,
                             onAttach = onPickDocument,
                             onToggleSpeech = onToggleSpeech,
+                            onCancelSpeech = onCancelSpeech,
                             speechText = speechText,
                             speechStatus = speechStatus,
                             speechListening = speechListening,
+                            onStartSpeechHold = onStartSpeechHold,
+                            onStopSpeechHold = onStopSpeechHold,
                             onConsumeSpeech = onConsumeSpeech,
                             onSpeak = onSpeak,
                             onStopSpeaking = onStopSpeaking,
@@ -263,10 +294,11 @@ fun NovaApp(
                         )
                         AppScreen.MEMORY -> MemoryScreen(state, viewModel)
                         AppScreen.DOCUMENTS -> DocumentScreen(state, viewModel, onPickDocument, onPickLegacy)
+                        AppScreen.FILES -> FileScreen(state, viewModel, onPickFolder)
                         AppScreen.ROUTINES -> RoutineScreen(state, viewModel)
                         AppScreen.DEVICE -> DeviceScreen(state, viewModel)
                         AppScreen.MODELS -> ModelScreen(state, viewModel, onPickModel, onDelete = { confirmDeleteModel = true })
-                        AppScreen.SETTINGS -> SettingsScreen(state.settings, viewModel::updateSettings)
+                        AppScreen.SETTINGS -> SettingsScreen(state, viewModel, onPickSpeechModel)
                     }
                 }
             }
@@ -365,10 +397,13 @@ private fun ChatScreen(
     onCancelAction: () -> Unit,
     onPermission: (String) -> Unit,
     onOpenSettings: () -> Unit,
-    onChooseApp: (String) -> Unit,
+    onChooseApp: (String, Boolean) -> Unit,
     onFeedback: (ChatMessage, Int) -> Unit,
     onAttach: () -> Unit,
     onToggleSpeech: () -> Unit,
+    onCancelSpeech: () -> Unit,
+    onStartSpeechHold: () -> Unit,
+    onStopSpeechHold: () -> Unit,
     speechText: String,
     speechStatus: String,
     speechListening: Boolean,
@@ -379,6 +414,7 @@ private fun ChatScreen(
 ) {
     var draft by rememberSaveable(state.selectedConversationId) { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val sendMessage: (String) -> Unit = { message -> onCancelSpeech(); onSend(message) }
     LaunchedEffect(speechText) { if (speechText.isNotBlank()) draft = speechText.take(8_000) }
     LaunchedEffect(state.selectedConversationId) { draft = ""; onConsumeSpeech() }
     LaunchedEffect(state.messages.size, state.streamingText.length, state.actionPlan, state.statusMessage) {
@@ -394,7 +430,7 @@ private fun ChatScreen(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (state.messages.isEmpty()) item { WelcomeCard(state.modelInfo, onQuickPrompt = onSend) }
+            if (state.messages.isEmpty()) item { WelcomeCard(state.modelInfo, onQuickPrompt = sendMessage) }
             itemsIndexed(state.messages, key = { _, message -> "message-${message.id}" }) { _, message ->
                 MessageBubble(
                     message = message,
@@ -406,15 +442,20 @@ private fun ChatScreen(
             }
             if (state.generating) item(key = "streaming") { StreamingBubble(state.streamingText) }
             state.actionPlan?.let { plan ->
-                item(key = "action-${plan.title}-${state.actionRequest}") {
-                    ActionConfirmationCard(
-                        state = state,
-                        onConfirm = onConfirmAction,
-                        onCancel = onCancelAction,
-                        onPermission = onPermission,
-                        onOpenSettings = onOpenSettings,
-                        onChooseApp = onChooseApp
-                    )
+                if (state.actionConfirmationRequired || state.actionPermission != null || state.actionSettings != null || state.actionChoices.isNotEmpty() || state.actionAuthorizationStarted) {
+                    item(key = "action-${plan.title}-${state.actionRequest}") {
+                        ActionConfirmationCard(
+                            state = state,
+                            requireConfirmation = state.actionConfirmationRequired,
+                            onConfirm = onConfirmAction,
+                            onCancel = onCancelAction,
+                            onPermission = onPermission,
+                            onOpenSettings = onOpenSettings,
+                            onChooseApp = onChooseApp
+                        )
+                    }
+                } else if (state.actionBusy) {
+                    item(key = "auto-action-${plan.title}") { Text("NOVA is performing ${plan.title.lowercase()}…", color = Sky, fontSize = 12.sp, modifier = Modifier.padding(start = 48.dp)) }
                 }
             }
             if (state.statusMessage.isNotBlank()) item(key = "chat-status-${state.statusMessage}") {
@@ -434,15 +475,18 @@ private fun ChatScreen(
             onDraftChange = { draft = it.take(8_000) },
             onSend = {
                 val message = draft.trim()
-                if (message.isNotBlank() && !state.generating && !state.processingMessage && !state.actionBusy && !state.importingModel && !state.modelMaintenanceBusy && !state.benchmarking) { onSend(message); draft = ""; onConsumeSpeech() }
+                if (message.isNotBlank() && !state.generating && !state.processingMessage && !state.actionBusy && !state.importingModel && !state.importingSpeechModel && !state.deletingSpeechModel && !state.importingDocument && !state.fileOperationBusy && !state.modelMaintenanceBusy && !state.benchmarking) { sendMessage(message); draft = ""; onConsumeSpeech() }
             },
             onStop = onStop,
             isGenerating = state.generating || state.processingMessage || state.benchmarking,
-            isBusy = state.processingMessage || state.actionBusy || state.importingModel || state.modelMaintenanceBusy || state.benchmarking,
+            isBusy = state.processingMessage || state.actionBusy || state.importingModel || state.importingSpeechModel || state.deletingSpeechModel || state.importingDocument || state.fileOperationBusy || state.modelMaintenanceBusy || state.benchmarking,
             onAttach = onAttach,
             onToggleSpeech = onToggleSpeech,
+            onStartSpeechHold = onStartSpeechHold,
+            onStopSpeechHold = onStopSpeechHold,
             speechListening = speechListening,
-            speechEnabled = state.settings.speechEnabled
+            speechEnabled = state.settings.speechEnabled,
+            executionMode = state.executionMode
         )
     }
 }
@@ -540,17 +584,19 @@ private fun StreamingBubble(text: String) {
 @Composable
 private fun ActionConfirmationCard(
     state: MainUiState,
+    requireConfirmation: Boolean,
     onConfirm: () -> Unit,
     onCancel: () -> Unit,
     onPermission: (String) -> Unit,
     onOpenSettings: () -> Unit,
-    onChooseApp: (String) -> Unit
+    onChooseApp: (String, Boolean) -> Unit
 ) {
     val plan = state.actionPlan ?: return
+    var rememberChoice by remember(plan.action) { mutableStateOf(false) }
     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF18272A)), shape = RoundedCornerShape(19.dp), border = BorderStroke(1.dp, Color(0xFF37665D))) {
         Column(Modifier.fillMaxWidth().padding(15.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("REVIEW BEFORE ANDROID ACTION", color = Mint, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                Text(if (requireConfirmation) "REVIEW BEFORE ANDROID ACTION" else "ANDROID ACCESS / APP CHOICE", color = Mint, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
             }
             Text(plan.title, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
             Text(plan.explanation, color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
@@ -560,8 +606,8 @@ private fun ActionConfirmationCard(
                 }
             }
             if (state.actionPermission != null) {
-                Text("Android permission needed. The action is still waiting for your approval.", color = Sky, fontSize = 12.sp)
-                OutlinedButton(onClick = { onPermission(state.actionPermission) }, modifier = Modifier.fillMaxWidth()) { Text("Grant Android permission") }
+                Text(if (requireConfirmation) "Android permission is needed after your confirmation." else "Android must ask you for this permission before the requested low-risk action can continue.", color = Sky, fontSize = 12.sp)
+                OutlinedButton(onClick = { onPermission(state.actionPermission) }, modifier = Modifier.fillMaxWidth()) { Text("Request Android permission") }
                 OutlinedButton(onClick = onCancel, enabled = !state.actionBusy, modifier = Modifier.fillMaxWidth()) { Text("Cancel pending action") }
             } else if (state.actionSettings != null) {
                 Text(state.statusMessage, color = Sky, fontSize = 12.sp)
@@ -571,12 +617,16 @@ private fun ActionConfirmationCard(
                 Text("Waiting for you to return from Android settings. NOVA will ask you to confirm again before applying the action.", color = Sky, fontSize = 12.sp)
                 OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel pending action") }
             } else if (state.actionChoices.isNotEmpty()) {
-                Text("Choose the app you meant:", color = Sky, fontSize = 12.sp)
+                Text("Choose the accessible installed app you meant:", color = Sky, fontSize = 12.sp)
                 state.actionChoices.forEach { candidate ->
-                    OutlinedButton(onClick = { onChooseApp(candidate.packageName) }, enabled = !state.actionBusy, modifier = Modifier.fillMaxWidth()) { Text(candidate.label) }
+                    OutlinedButton(onClick = { onChooseApp(candidate.packageName, rememberChoice) }, enabled = !state.actionBusy, modifier = Modifier.fillMaxWidth()) { Text(candidate.label) }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = rememberChoice, onCheckedChange = { rememberChoice = it })
+                    Text("Remember this app for this name", color = Muted, fontSize = 11.sp)
                 }
                 OutlinedButton(onClick = onCancel, enabled = !state.actionBusy, modifier = Modifier.fillMaxWidth()) { Text("Cancel pending action") }
-            } else {
+            } else if (requireConfirmation) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(onClick = onConfirm, enabled = !state.actionBusy, modifier = Modifier.weight(1f)) {
                         if (state.actionBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Ink)
@@ -584,6 +634,8 @@ private fun ActionConfirmationCard(
                     }
                     OutlinedButton(onClick = onCancel, enabled = !state.actionBusy, modifier = Modifier.weight(0.75f)) { Text("Cancel") }
                 }
+            } else {
+                Text("NOVA is continuing the low-risk action you explicitly requested.", color = Muted, fontSize = 11.sp)
             }
             if (state.actionBusy) Text("Android action in progress…", color = Muted, fontSize = 11.sp)
             Text("NOVA cannot bypass Android permission prompts or screen locks.", color = Muted, fontSize = 10.sp)
@@ -601,9 +653,15 @@ private fun Composer(
     isBusy: Boolean,
     onAttach: () -> Unit,
     onToggleSpeech: () -> Unit,
+    onStartSpeechHold: () -> Unit,
+    onStopSpeechHold: () -> Unit,
     speechListening: Boolean,
-    speechEnabled: Boolean
+    speechEnabled: Boolean,
+    executionMode: ExecutionMode
 ) {
+    val currentToggleSpeech by rememberUpdatedState(onToggleSpeech)
+    val currentStartSpeechHold by rememberUpdatedState(onStartSpeechHold)
+    val currentStopSpeechHold by rememberUpdatedState(onStopSpeechHold)
     Column(Modifier.fillMaxWidth().background(Panel).padding(horizontal = 10.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             IconButton(onClick = onAttach, enabled = !isGenerating && !isBusy) { Text("+", color = Mint, fontSize = 25.sp, fontWeight = FontWeight.Light) }
@@ -627,7 +685,34 @@ private fun Composer(
                 )
             )
             if (speechEnabled) {
-                TextButton(onClick = onToggleSpeech, enabled = !isGenerating && !isBusy) {
+                val canListen = !isGenerating && !isBusy
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (speechListening) Color(0xFF492326) else Color.Transparent)
+                        .pointerInput(canListen) {
+                            if (canListen) {
+                                var holdStarted = false
+                                detectTapGestures(
+                                    onLongPress = { holdStarted = true; currentStartSpeechHold() },
+                                    onPress = {
+                                        tryAwaitRelease()
+                                        if (holdStarted) { holdStarted = false; currentStopSpeechHold() }
+                                    },
+                                    onTap = { currentToggleSpeech() }
+                                )
+                            }
+                        }
+                        .semantics {
+                            contentDescription = if (speechListening) "Stop offline voice input; tap or hold" else "Offline voice input; tap to toggle or hold to talk"
+                            role = Role.Button
+                            onClick {
+                                if (canListen) { onToggleSpeech(); true } else false
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(if (speechListening) "Stop" else "Mic", color = if (speechListening) Danger else Sky, fontSize = 12.sp)
                 }
             }
@@ -639,7 +724,7 @@ private fun Composer(
                 Icon(if (isGenerating) Icons.Default.Close else Icons.Default.Send, contentDescription = if (isGenerating) "Stop current NOVA operation" else "Send message", tint = if (isGenerating) Danger else if (draft.isNotBlank() && !isBusy) Ink else Muted)
             }
         }
-        Text("Messages are stored locally. Device actions require your confirmation.", modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 5.dp), fontSize = 9.sp, color = Muted)
+        Text("Messages are local · ${executionMode.footer}", modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 5.dp), fontSize = 9.sp, color = Muted, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
     }
 }
 
@@ -780,15 +865,181 @@ private fun DocumentScreen(state: MainUiState, viewModel: MainViewModel, onPickD
 }
 
 @Composable
+private fun FileScreen(state: MainUiState, viewModel: MainViewModel, onPickFolder: () -> Unit) {
+    var query by rememberSaveable { mutableStateOf(state.fileQuery) }
+    var searchContents by rememberSaveable { mutableStateOf(state.fileSearchContents) }
+    var folderName by rememberSaveable { mutableStateOf("") }
+    var selectedDestination by rememberSaveable { mutableStateOf("") }
+    var destinationMenu by remember { mutableStateOf(false) }
+    var deleteSelection by remember { mutableStateOf(false) }
+    var moveSelection by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<ManagedFile?>(null) }
+    var renameDraft by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(state.fileQuery) { if (state.fileQuery.isNotBlank()) query = state.fileQuery }
+    LaunchedEffect(state.fileSearchContents) { searchContents = state.fileSearchContents }
+    LaunchedEffect(state.duplicateSearchComplete) { if (state.duplicateSearchComplete) searchContents = false }
+    LaunchedEffect(state.authorizedFolders) {
+        if (state.authorizedFolders.none { it.uri == selectedDestination }) selectedDestination = state.authorizedFolders.firstOrNull()?.uri.orEmpty()
+    }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        PageHeading("Files", "SAF-authorized folders only · local processing")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = onPickFolder, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Add, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("Authorize folder") }
+            Text("${state.authorizedFolders.size} / 12", color = Muted, fontSize = 11.sp)
+        }
+        OutlinedButton(onClick = viewModel::openDownloads, modifier = Modifier.fillMaxWidth()) { Text("Open Android Downloads") }
+        Text("Opens Android's Downloads app; it does not grant NOVA access. Android may restrict selecting the Downloads root; choose an allowed folder or individual file instead.", color = Muted, fontSize = 10.sp, lineHeight = 14.sp)
+        if (state.authorizedFolders.isEmpty()) EmptyCard("No authorized folders", "Choose a folder with Android's document picker. NOVA will not scan other storage locations.")
+        else {
+            Text("AUTHORIZED LOCATIONS", color = Muted, fontSize = 9.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Bold)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                state.authorizedFolders.forEach { folder ->
+                    Row(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(10.dp)).padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(folder.label, modifier = Modifier.weight(1f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (selectedDestination == folder.uri) Text("Destination", color = Mint, fontSize = 9.sp)
+                        TextButton(onClick = { viewModel.revokeFolder(folder) }, enabled = !state.fileOperationBusy) { Text("Revoke", color = Danger, fontSize = 10.sp) }
+                    }
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(value = query, onValueChange = { query = it.take(160) }, modifier = Modifier.weight(1f), singleLine = true, label = { Text(if (searchContents) "Text to find in file contents" else "Find files by type or name") })
+            Button(onClick = { viewModel.searchFiles(query, searchContents) }, enabled = query.isNotBlank() && !state.fileOperationBusy) {
+                if (state.fileOperationBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Ink) else Icon(Icons.Default.Search, contentDescription = if (searchContents) "Search authorized text-file contents" else "Search authorized file names")
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = searchContents, onCheckedChange = { searchContents = it }, enabled = !state.fileOperationBusy)
+            Text("Search small TXT, MD, CSV, JSON and LOG contents locally · 256 KiB/file, 16 MiB/search", color = Muted, fontSize = 10.sp)
+        }
+        if (state.fileOperationBusy) {
+            OutlinedButton(onClick = viewModel::cancelFileOperation, modifier = Modifier.fillMaxWidth()) { Text("Cancel file operation", color = Danger) }
+            state.fileOperationProgress?.let { progress ->
+                val byteProgress = progress.expectedBytes?.let { "${formatBytes(progress.bytesProcessed)} / ${formatBytes(it)}" }
+                    ?: "${formatBytes(progress.bytesProcessed)} processed"
+                Text(
+                    "${progress.operation} · ${progress.completedFiles} of ${progress.totalFiles} file(s) · ${progress.currentFileName} · $byteProgress",
+                    color = Sky,
+                    fontSize = 10.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        AssistChip(
+            onClick = viewModel::findDuplicateFiles,
+            enabled = state.authorizedFolders.isNotEmpty() && !state.fileOperationBusy,
+            label = { Text("Find potential duplicates") }
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            listOf("PDFs" to "pdf", "APKs" to "apk", "ZIPs" to "zip", "Images" to "images", "Large >100 MB" to "larger than 100 MB").forEach { (label, value) ->
+                AssistChip(onClick = { query = value; searchContents = false; viewModel.searchFiles(value) }, enabled = !state.fileOperationBusy, label = { Text(label, fontSize = 9.sp) })
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(value = folderName, onValueChange = { folderName = it.take(100) }, modifier = Modifier.weight(1f), singleLine = true, label = { Text("New folder name") })
+            Box {
+                OutlinedButton(onClick = { destinationMenu = true }, enabled = state.authorizedFolders.isNotEmpty()) { Text(state.authorizedFolders.firstOrNull { it.uri == selectedDestination }?.label?.take(12) ?: "Choose") }
+                DropdownMenu(expanded = destinationMenu, onDismissRequest = { destinationMenu = false }) {
+                    state.authorizedFolders.forEach { folder -> DropdownMenuItem(text = { Text(folder.label) }, onClick = { selectedDestination = folder.uri; destinationMenu = false }) }
+                }
+            }
+            Button(onClick = { viewModel.createFileFolder(folderName, selectedDestination); folderName = "" }, enabled = folderName.isNotBlank() && selectedDestination.isNotBlank() && !state.fileOperationBusy) { Text("Create") }
+        }
+        if (state.selectedFileUris.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${state.selectedFileUris.size} selected", color = Mint, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                TextButton(onClick = { viewModel.copySelectedFiles(selectedDestination) }, enabled = selectedDestination.isNotBlank() && !state.fileOperationBusy) { Text("Copy") }
+                TextButton(onClick = { moveSelection = true }, enabled = selectedDestination.isNotBlank() && !state.fileOperationBusy) { Text("Move") }
+                TextButton(onClick = { viewModel.createZipFromSelection(selectedDestination, "nova-archive") }, enabled = selectedDestination.isNotBlank() && !state.fileOperationBusy) { Text("ZIP") }
+                if (state.selectedFileUris.size == 1 && state.fileResults.firstOrNull { it.uri in state.selectedFileUris }?.name?.endsWith(".zip", true) == true) {
+                    TextButton(onClick = { viewModel.extractSelectedZip(selectedDestination) }, enabled = selectedDestination.isNotBlank() && !state.fileOperationBusy) { Text("Extract") }
+                }
+                TextButton(onClick = { deleteSelection = true }, enabled = !state.fileOperationBusy) { Text("Delete", color = Danger) }
+            }
+        }
+        Text("${state.fileResults.size} result(s) · tap a text file to preview locally; selected-file operations never overwrite existing names.", color = Muted, fontSize = 10.sp)
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(bottom = 20.dp)) {
+            if (state.duplicateSearchComplete && state.duplicateFileGroups.isEmpty()) {
+                item { EmptyCard("No potential duplicates found", "No identical file content was confirmed in this bounded scan. Large, inaccessible or later results may have been skipped by NOVA's per-file and total hash limits.") }
+            } else if (state.duplicateFileGroups.isNotEmpty()) {
+                item { Text("POTENTIAL DUPLICATE GROUPS · verify names and folders before acting", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+                itemsIndexed(state.duplicateFileGroups) { index, group ->
+                    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(13.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Group ${index + 1} · ${group.files.size} files · ${formatBytes(group.sizeBytes)} each · matching SHA-256", color = Mint, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                            group.files.forEach { file ->
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = file.uri in state.selectedFileUris, onCheckedChange = { viewModel.toggleFileSelection(file) })
+                                    Column(Modifier.weight(1f).clip(RoundedCornerShape(6.dp)).clickableCompat { viewModel.readFilePreview(file) }.padding(vertical = 5.dp)) {
+                                        Text(file.name, fontWeight = FontWeight.Medium, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(file.rootUri.take(70), color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    TextButton(onClick = { renameTarget = file; renameDraft = file.name }) { Text("Rename", fontSize = 9.sp) }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (state.fileResults.isEmpty()) item { EmptyCard("No file results", "Search PDFs, APKs, ZIPs, images, recent files or names. Only your authorized folders are searched.") }
+                items(state.fileResults, key = { "managed-${it.uri}" }) { file ->
+                    Row(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(12.dp)).padding(horizontal = 7.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = file.uri in state.selectedFileUris, onCheckedChange = { viewModel.toggleFileSelection(file) })
+                        Column(Modifier.weight(1f).clip(RoundedCornerShape(6.dp)).clickableCompat { viewModel.readFilePreview(file) }.padding(vertical = 5.dp)) {
+                            Text(file.name, fontWeight = FontWeight.Medium, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${formatBytes(file.sizeBytes)} · ${file.rootUri.take(54)}", color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        TextButton(onClick = { renameTarget = file; renameDraft = file.name }) { Text("Rename", fontSize = 9.sp) }
+                    }
+                }
+            }
+        }
+    }
+    if (deleteSelection) AlertDialog(
+        onDismissRequest = { deleteSelection = false },
+        title = { Text("Delete selected files?") },
+        text = { Text("This permanently deletes ${state.selectedFileUris.size} selected file(s) from the authorized folder(s). NOVA will not delete folders or files outside those selections.", color = Muted) },
+        confirmButton = { Button(onClick = { deleteSelection = false; viewModel.deleteSelectedFiles() }, colors = ButtonDefaults.buttonColors(containerColor = Danger)) { Text("Delete files") } },
+        dismissButton = { TextButton(onClick = { deleteSelection = false }) { Text("Cancel") } },
+        containerColor = PanelRaised
+    )
+    if (moveSelection) AlertDialog(
+        onDismissRequest = { moveSelection = false },
+        title = { Text("Move selected files?") },
+        text = { Text("NOVA will copy each file into the selected authorized folder, then remove its source only if the copy succeeds. Continue?", color = Muted) },
+        confirmButton = { Button(onClick = { moveSelection = false; viewModel.copySelectedFiles(selectedDestination, move = true) }) { Text("Move files") } },
+        dismissButton = { TextButton(onClick = { moveSelection = false }) { Text("Cancel") } },
+        containerColor = PanelRaised
+    )
+    renameTarget?.let { file -> AlertDialog(
+        onDismissRequest = { renameTarget = null },
+        title = { Text("Rename file") },
+        text = { OutlinedTextField(value = renameDraft, onValueChange = { renameDraft = it.take(120) }, singleLine = true, label = { Text("New name") }) },
+        confirmButton = { Button(onClick = { viewModel.renameFile(file.uri, renameDraft); renameTarget = null }) { Text("Rename") } },
+        dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } },
+        containerColor = PanelRaised
+    ) }
+    state.filePreview?.let { (title, text) -> AlertDialog(
+        onDismissRequest = viewModel::closeFilePreview,
+        title = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = { SelectionContainer { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) { Text(text, fontSize = 12.sp, lineHeight = 17.sp) } } },
+        confirmButton = { TextButton(onClick = viewModel::closeFilePreview) { Text("Close") } },
+        containerColor = PanelRaised
+    ) }
+}
+
+@Composable
 private fun RoutineScreen(state: MainUiState, viewModel: MainViewModel) {
     var showCreate by remember { mutableStateOf(false) }
     var name by rememberSaveable { mutableStateOf("") }
     var commands by rememberSaveable { mutableStateOf("") }
     var deleteCandidate by remember { mutableStateOf<StoredRoutine?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PageHeading("Routines", "Saved steps · always require confirmation")
+        PageHeading("Routines", "Named actions · authorization is exact and locally stored")
         Button(onClick = { showCreate = true }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Add, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("Create routine") }
-        Text("Routines run only commands you explicitly saved. NOVA shows every step and waits for your confirmation before running them.", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+        Text("Routines are manual by default. In Trusted Routines mode, only an exact routine you authorize can run automatically, with a four-step and ten-runs-per-day limit. Sensitive actions cannot be trusted.", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp), contentPadding = PaddingValues(bottom = 20.dp)) {
             if (state.routines.isEmpty()) item { EmptyCard("No routines yet", "Create a routine with supported actions, then say “run routine [name]” in chat.") }
             items(state.routines, key = { "routine-${it.id}" }) { routine ->
@@ -803,7 +1054,14 @@ private fun RoutineScreen(state: MainUiState, viewModel: MainViewModel) {
                             IconButton(onClick = { deleteCandidate = routine }) { Icon(Icons.Default.Delete, contentDescription = "Delete routine", tint = Danger) }
                         }
                         routine.commands.forEachIndexed { index, command -> Text("${index + 1}. $command", color = Muted, fontSize = 12.sp) }
-                        OutlinedButton(onClick = { viewModel.submitMessage("Run routine ${routine.name}") }, enabled = routine.enabled, modifier = Modifier.fillMaxWidth()) { Text("Review and run") }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Authorize as trusted routine", fontSize = 12.sp)
+                                Text("Only safe exact steps · maximum 4 steps / 10 runs per day", color = Muted, fontSize = 10.sp)
+                            }
+                            Switch(checked = routine.trusted, onCheckedChange = { viewModel.setRoutineTrusted(routine, it) }, enabled = routine.enabled)
+                        }
+                        OutlinedButton(onClick = { viewModel.submitMessage("Run routine ${routine.name}") }, enabled = routine.enabled, modifier = Modifier.fillMaxWidth()) { Text(if (routine.trusted && state.executionMode == ExecutionMode.TRUSTED_ROUTINES) "Run trusted routine" else "Review and run") }
                     }
                 }
             }
@@ -831,10 +1089,55 @@ private fun RoutineScreen(state: MainUiState, viewModel: MainViewModel) {
 }
 
 @Composable
+private fun InstalledAppsCard(state: MainUiState, viewModel: MainViewModel) {
+    var filter by rememberSaveable { mutableStateOf("") }
+    val visible = state.installedApps.filter { app ->
+        filter.isBlank() || app.label.contains(filter, true) || app.packageName.contains(filter, true) || app.aliases.any { it.contains(filter, true) }
+    }
+    SettingsCard("Installed application registry", "${state.installedApps.size} launcher-visible app(s) · refreshed when this screen opens. Android package visibility may hide apps inside GBox or another container.") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(value = filter, onValueChange = { filter = it.take(64) }, modifier = Modifier.weight(1f), singleLine = true, label = { Text("Find an installed app") })
+            TextButton(onClick = viewModel::refreshApps) { Text("Refresh") }
+        }
+        if (state.installedApps.isEmpty()) {
+            Text("No accessible launcher applications were returned by Android. NOVA will not guess an installed package.", color = Muted, fontSize = 11.sp)
+        } else {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(visible, key = { "app-${it.packageName}" }) { app ->
+                    var aliases by rememberSaveable(app.packageName) { mutableStateOf(app.aliases.joinToString(", ")) }
+                    Column(Modifier.fillMaxWidth().background(Color(0xFF0D141D), RoundedCornerShape(12.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(app.label, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        Text(app.packageName, color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (app.lastSuccessfulLaunch != null) Text("Last launch request accepted ${formatDate(app.lastSuccessfulLaunch)}", color = Muted, fontSize = 9.sp)
+                        OutlinedTextField(value = aliases, onValueChange = { aliases = it.take(320) }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Aliases, separated by commas") })
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(onClick = { viewModel.setAppAliases(app.packageName, aliases) }) { Text("Save aliases") }
+                            val name = AppResolver.normalize(app.label)
+                            val looksBrowser = name.contains("browser") || name.contains("chrome") || name.contains("internet") || app.packageName in setOf("com.android.chrome", "com.huawei.browser", "com.android.browser")
+                            if (looksBrowser) TextButton(onClick = { viewModel.setPreferredApp("browser", app.packageName) }) { Text("Use as browser") }
+                        }
+                    }
+                }
+                if (visible.isEmpty()) item { Text("No accessible app matches that filter.", color = Muted, fontSize = 11.sp) }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DeviceScreen(state: MainUiState, viewModel: MainViewModel) {
     val snapshot = state.deviceSnapshot
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PageHeading("Device status", "Live readings from Android · no estimates")
+        PageHeading("Device control", "Local app registry · policy · Android capability checks")
+        SettingsCard("Execution policy · ${state.executionMode.title}", state.executionMode.footer) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                FilterChip(selected = state.executionMode == ExecutionMode.MANUAL, onClick = { viewModel.setExecutionMode(ExecutionMode.MANUAL) }, label = { Text("Manual", fontSize = 10.sp) })
+                FilterChip(selected = state.executionMode == ExecutionMode.SMART, onClick = { viewModel.setExecutionMode(ExecutionMode.SMART) }, label = { Text("Smart", fontSize = 10.sp) })
+                FilterChip(selected = state.executionMode == ExecutionMode.TRUSTED_ROUTINES, onClick = { viewModel.setExecutionMode(ExecutionMode.TRUSTED_ROUTINES) }, label = { Text("Trusted routines", fontSize = 10.sp) })
+            }
+            Text("Smart mode runs only allowlisted, directly requested low-risk actions. Messages, posts, sharing, purchases, installs, security changes and destructive file operations still require explicit confirmation. Android permissions, locks and authentication are never bypassed.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+        }
+        InstalledAppsCard(state, viewModel)
         if (snapshot == null) EmptyCard("Device readings unavailable", "Tap refresh to query Android's current battery and storage status.")
         else {
             Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(19.dp)) {
@@ -860,9 +1163,9 @@ private fun DeviceScreen(state: MainUiState, viewModel: MainViewModel) {
         }
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0D1820)), shape = RoundedCornerShape(18.dp)) {
             Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("CONFIRMED DEVICE ACTIONS", color = Mint, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 1.sp)
-                Text("Ask in chat, for example “Turn on flashlight” or “Set media volume to 40%”. NOVA previews the action; nothing runs before you confirm.", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
-                Text("Android protects Wi-Fi/Bluetooth changes and app permissions. NOVA opens the relevant Android settings; it does not bypass system controls.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                Text("DEVICE ACTION BOUNDARIES", color = Mint, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 1.sp)
+                Text("Ask in chat: “Open camera”, “Open Facebook”, “Turn on flash”, “Search the web for …” or “Find my PDFs”. The selected execution policy controls whether a low-risk action runs immediately.", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+                Text("Android permission prompts, app-choice ambiguity, lock screens, authentication, posting, sending, payments, installations and destructive file operations are not bypassed.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
             }
         }
         Text("RECENT DEVICE ACTIONS", color = Muted, fontSize = 10.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
@@ -909,13 +1212,13 @@ private fun ModelScreen(state: MainUiState, viewModel: MainViewModel, onPickMode
                             CircularProgressIndicator(Modifier.size(20.dp), color = Mint, strokeWidth = 2.dp)
                             OutlinedButton(onClick = viewModel::cancelModelImport, modifier = Modifier.fillMaxWidth()) { Text("Cancel import") }
                         } else {
-                            Button(onClick = onPickModel, enabled = info.engineAvailable && !state.actionBusy && !state.generating && !state.processingMessage && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text(if (info.imported) "Import / replace model" else "Choose GGUF model") }
+                            Button(onClick = onPickModel, enabled = info.engineAvailable && !state.actionBusy && !state.generating && !state.processingMessage && !state.importingSpeechModel && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text(if (info.imported) "Import / replace model" else "Choose GGUF model") }
                             if (info.imported) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                    FilledTonalButton(onClick = viewModel::loadModel, enabled = info.engineAvailable && !info.loaded && !state.actionBusy && !state.generating && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text(if (info.loaded) "Loaded" else "Load") }
-                                    OutlinedButton(onClick = viewModel::unloadModel, enabled = info.loaded && !state.actionBusy && !state.generating && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text("Unload from RAM") }
+                                    FilledTonalButton(onClick = viewModel::loadModel, enabled = info.engineAvailable && !info.loaded && !state.actionBusy && !state.generating && !state.importingSpeechModel && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text(if (info.loaded) "Loaded" else "Load") }
+                                    OutlinedButton(onClick = viewModel::unloadModel, enabled = info.loaded && !state.actionBusy && !state.generating && !state.importingSpeechModel && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text("Unload from RAM") }
                                 }
-                                OutlinedButton(onClick = onDelete, enabled = !state.actionBusy && !state.generating && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text("Delete stored model", color = Danger) }
+                                OutlinedButton(onClick = onDelete, enabled = !state.actionBusy && !state.generating && !state.importingSpeechModel && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text("Delete stored model", color = Danger) }
                             }
                         }
                     }
@@ -1014,7 +1317,7 @@ private fun BenchmarkCard(state: MainUiState, viewModel: MainViewModel) {
     SettingsCard("On-device benchmark", "Uses one fixed local prompt and a short generation, with two trials each at 2, 3 and 4 CPU threads. Results are measured on this device; keep it cool and plugged in for repeatable tests.") {
         Button(
             onClick = viewModel::benchmarkModel,
-            enabled = state.modelInfo.imported && state.modelInfo.engineAvailable && !state.generating && !state.processingMessage && !state.benchmarking && !state.actionBusy && !state.modelMaintenanceBusy && state.actionPlan == null,
+            enabled = state.modelInfo.imported && state.modelInfo.engineAvailable && !state.generating && !state.processingMessage && !state.importingSpeechModel && !state.benchmarking && !state.actionBusy && !state.modelMaintenanceBusy && state.actionPlan == null,
             modifier = Modifier.fillMaxWidth()
         ) { Text(if (state.benchmarking) "Benchmarking…" else "Benchmark CPU threads") }
         if (state.benchmarking) {
@@ -1041,10 +1344,33 @@ private fun BenchmarkCard(state: MainUiState, viewModel: MainViewModel) {
 }
 
 @Composable
-private fun SettingsScreen(settings: AppSettings, update: ((AppSettings) -> AppSettings) -> Unit) {
+private fun SettingsScreen(state: MainUiState, viewModel: MainViewModel, onPickSpeechModel: () -> Unit) {
+    val settings = state.settings
+    val update: ((AppSettings) -> AppSettings) -> Unit = viewModel::updateSettings
+    var speechBackendMenu by remember { mutableStateOf(false) }
+    var confirmRemoveSpeechModel by remember { mutableStateOf(false) }
+    var showAccessibilityDisclosure by remember { mutableStateOf(false) }
+    val canManageSpeechModel = !state.importingSpeechModel && !state.deletingSpeechModel && !state.speechModelInUse && !state.generating && !state.processingMessage && !state.importingModel && !state.benchmarking && !state.actionBusy && !state.modelMaintenanceBusy && !state.fileOperationBusy && state.actionPlan == null
+    LaunchedEffect(Unit) { viewModel.refreshOfflineSpeechModel() }
+    val speechBackends = listOf(
+        "auto" to "Automatic · Vosk first, Android on-device if available",
+        "vosk" to "Vosk · imported local model only",
+        "android" to "Android · installed on-device recognizer only"
+    )
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PageHeading("Settings", "Local controls · nothing is uploaded")
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item {
+                SettingsCard("Optional screen access", "Off by default. This separate accessibility service can read visible text and activate exact-label controls in other apps after you review a request.") {
+                    Text("NOVA consent: ${if (state.accessibilityConsentAccepted) "accepted" else "not accepted"} · Android service: ${if (state.accessibilityServiceEnabled) "enabled" else "disabled"}", color = Muted, fontSize = 12.sp)
+                    if (state.accessibilityConsentAccepted) {
+                        OutlinedButton(onClick = { viewModel.setAccessibilityConsent(false) }, modifier = Modifier.fillMaxWidth()) { Text("Revoke NOVA consent") }
+                        OutlinedButton(onClick = viewModel::openAccessibilitySettings, modifier = Modifier.fillMaxWidth()) { Text("Open Android accessibility settings") }
+                    } else {
+                        OutlinedButton(onClick = { showAccessibilityDisclosure = true }, modifier = Modifier.fillMaxWidth()) { Text("Review screen access disclosure") }
+                    }
+                }
+            }
             item {
                 SettingsSwitch(
                     title = "Use saved memories and documents",
@@ -1056,14 +1382,62 @@ private fun SettingsScreen(settings: AppSettings, update: ((AppSettings) -> AppS
             item {
                 SettingsSwitch(
                     title = "Voice features",
-                    detail = "Mic uses Android's on-device recognizer only (Android 12+); Speak selects an installed offline voice. No online fallback.",
+                    detail = "Microphone input is off until enabled here and started by you. TTS uses only an installed offline voice. No audio is saved or sent to a cloud service.",
                     checked = settings.speechEnabled,
                     onChecked = { checked -> update { it.copy(speechEnabled = checked) } }
                 )
             }
             item {
+                SettingsCard("Offline speech recognizer", "Automatic prefers your imported Vosk model, then uses Android's on-device recognizer only if installed and available. Choosing either engine explicitly never falls back to the other or to a network service.") {
+                    Box {
+                        OutlinedButton(onClick = { speechBackendMenu = true }, modifier = Modifier.fillMaxWidth()) {
+                            Text(speechBackends.firstOrNull { it.first == settings.speechBackend }?.second ?: speechBackends.first().second)
+                        }
+                        DropdownMenu(expanded = speechBackendMenu, onDismissRequest = { speechBackendMenu = false }) {
+                            speechBackends.forEach { (key, label) ->
+                                DropdownMenuItem(text = { Text(label) }, onClick = {
+                                    speechBackendMenu = false
+                                    update { it.copy(speechBackend = key) }
+                                })
+                            }
+                        }
+                    }
+                    Text("Vosk is fully offline after you import a compatible model ZIP. Android recognition requires Android 12+ and an installed on-device language pack; the setting does not guarantee availability.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                    state.offlineSpeechModel?.let { model ->
+                        Text("Imported local model: ${model.name} · ${formatBytes(model.sizeBytes)}", color = Mint, fontSize = 12.sp)
+                    } ?: Text("No Vosk model imported. Vosk mode will ask you to import one; Automatic may use Android on-device recognition if available.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                    if (state.importingSpeechModel) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                            CircularProgressIndicator(Modifier.size(16.dp), color = Mint, strokeWidth = 2.dp)
+                            Text("Extracted ${formatBytes(state.speechModelImportBytes)} · validating model layout…", color = Sky, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = viewModel::cancelOfflineSpeechModelImport) { Text("Cancel", color = Danger) }
+                        }
+                    } else if (state.deletingSpeechModel) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                            CircularProgressIndicator(Modifier.size(16.dp), color = Mint, strokeWidth = 2.dp)
+                            Text("Removing the local Vosk model…", color = Sky, fontSize = 11.sp)
+                        }
+                    } else if (state.speechModelInUse) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                            CircularProgressIndicator(Modifier.size(16.dp), color = Mint, strokeWidth = 2.dp)
+                            Text("Local Vosk recognition is still stopping. Wait before replacing or removing the model.", color = Sky, fontSize = 11.sp, lineHeight = 15.sp)
+                        }
+                    } else {
+                        Button(onClick = onPickSpeechModel, enabled = canManageSpeechModel, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (state.offlineSpeechModel == null) "Import Vosk model ZIP" else "Replace Vosk model ZIP")
+                        }
+                        if (state.offlineSpeechModel != null) {
+                            OutlinedButton(onClick = { confirmRemoveSpeechModel = true }, enabled = canManageSpeechModel, modifier = Modifier.fillMaxWidth()) {
+                                Text("Remove local Vosk model", color = Danger)
+                            }
+                        }
+                    }
+                    Text("Import your own Vosk model archive from a local file. NOVA validates the ZIP paths, size limits and required model layout, then checks native compatibility when first used. No model is bundled or downloaded.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                }
+            }
+            item {
                 SettingsCard("NOVA identity", "The assistant identity is local and independent of the imported model publisher.") {
-                    Text("NOVA · SEED ZERO · personal offline AI assistant · Android · version 4.1.0", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    Text("NOVA · SEED ZERO · personal offline AI assistant · Android · version 4.2.0", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                     OutlinedTextField(
                         value = settings.ownerName,
                         onValueChange = { value -> update { it.copy(ownerName = value.take(80)) } },
@@ -1078,6 +1452,26 @@ private fun SettingsScreen(settings: AppSettings, update: ((AppSettings) -> AppS
                 }
             }
         }
+    }
+    if (showAccessibilityDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showAccessibilityDisclosure = false },
+            title = { Text("Allow optional screen access?") },
+            text = { Text("If you also enable NOVA in Android Accessibility settings, a reviewed command can read visible text from another app or click a matching visible label. Visible text may include sensitive information. NOVA ignores accessibility events and skips editable and password fields, but cannot guarantee all sensitive content is excluded. Extracted text appears on screen and is not saved to action history. Android grants broad screen access while the service is enabled. Revoke NOVA consent here at any time and disable the service in Android settings separately.") },
+            confirmButton = { Button(onClick = { showAccessibilityDisclosure = false; viewModel.setAccessibilityConsent(true); viewModel.openAccessibilitySettings() }) { Text("Agree and open settings") } },
+            dismissButton = { TextButton(onClick = { showAccessibilityDisclosure = false }) { Text("Not now") } },
+            containerColor = PanelRaised
+        )
+    }
+    if (confirmRemoveSpeechModel) {
+        AlertDialog(
+            onDismissRequest = { confirmRemoveSpeechModel = false },
+            title = { Text("Remove local speech model?") },
+            text = { Text("This deletes the imported Vosk model from NOVA's private storage. Conversations and other models are not changed.", color = Muted) },
+            confirmButton = { Button(onClick = { confirmRemoveSpeechModel = false; viewModel.deleteOfflineSpeechModel() }, colors = ButtonDefaults.buttonColors(containerColor = Danger)) { Text("Remove model") } },
+            dismissButton = { TextButton(onClick = { confirmRemoveSpeechModel = false }) { Text("Cancel") } },
+            containerColor = PanelRaised
+        )
     }
 }
 

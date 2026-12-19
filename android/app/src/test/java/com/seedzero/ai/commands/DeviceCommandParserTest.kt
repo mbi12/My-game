@@ -11,6 +11,11 @@ class DeviceCommandParserTest {
         assertEquals(DeviceAction.Flashlight(false), DeviceCommandParser.parse("Please turn off the torch."))
         assertEquals(DeviceAction.Volume(80), DeviceCommandParser.parse("Set media volume to 80%"))
         assertEquals(DeviceAction.VolumeDelta(-10), DeviceCommandParser.parse("turn volume down"))
+        assertEquals(DeviceAction.VolumeDelta(50), DeviceCommandParser.parse("turn volume up by 50"))
+        assertEquals(DeviceAction.VolumeDelta(-50), DeviceCommandParser.parse("turn volume down by 50%"))
+        assertEquals(DeviceAction.VolumeDelta(51), DeviceCommandParser.parse("turn volume up by 51"))
+        assertNull(DeviceCommandParser.parse("turn volume up by 101"))
+        assertNull(DeviceCommandParser.parse("turn volume down by 999999999999"))
         assertNull(DeviceCommandParser.parse("Set media volume to 101%"))
     }
 
@@ -83,5 +88,47 @@ class DeviceCommandParserTest {
         )
         assertEquals(DeviceAction.MediaPlayback(false), DeviceCommandParser.parse("Pause music"))
         assertEquals(DeviceAction.MediaPlayback(true), DeviceCommandParser.parse("Resume playback"))
+    }
+
+    @Test
+    fun browserAndFileCommandsAreStructuredLocally() {
+        assertEquals(DeviceAction.OpenBrowser, DeviceCommandParser.parse("Open default browser"))
+        assertEquals(DeviceAction.BrowserSearch("huawei phones"), DeviceCommandParser.parse("Search the web for Huawei phones"))
+        assertEquals(DeviceAction.YouTubeSearch("android development"), DeviceCommandParser.parse("Search YouTube for Android development"))
+        assertEquals(DeviceAction.OpenUrl("https://example.com/path"), DeviceCommandParser.parse("Open https://example.com/path"))
+        assertEquals(DeviceAction.OpenUrl("https://not.example/path/if?value=no"), DeviceCommandParser.parse("Open https://not.example/path/if?value=no"))
+        assertNull(DeviceCommandParser.parse("Open javascript:alert(1)"))
+        assertEquals(DeviceAction.FileSearch("find my pdfs"), DeviceCommandParser.parse("Find my PDFs"))
+        assertEquals(DeviceAction.FileSearch("find files larger than 100 mb"), DeviceCommandParser.parse("Find files larger than 100 MB"))
+        assertEquals(DeviceAction.CreateFolder("school"), DeviceCommandParser.parse("Create a folder called School"))
+        assertNull(DeviceCommandParser.parse("Open YouTube and search for artificial intelligence"))
+        assertEquals(
+            listOf(DeviceAction.LaunchApp("youtube"), DeviceAction.YouTubeSearch("artificial intelligence")),
+            DeviceCommandParser.parseSequence("Open YouTube and search for artificial intelligence")
+        )
+    }
+
+    @Test
+    fun reviewedTaskPlansCanOpenAndReadAPageOrTapOneExactVisibleLabel() {
+        assertEquals(DeviceAction.ReadVisibleScreen(), DeviceCommandParser.parse("Read current page"))
+        assertEquals(DeviceAction.TapVisibleText("continue"), DeviceCommandParser.parse("Tap the button Continue"))
+        assertEquals(
+            listOf(DeviceAction.OpenUrl("https://example.com/path"), DeviceAction.ReadVisibleScreen()),
+            DeviceCommandParser.parseSequence("Open https://example.com/path and then read current page")
+        )
+        assertEquals(
+            listOf(DeviceAction.Flashlight(true), DeviceAction.Volume(40)),
+            DeviceCommandParser.parseSequence("Plan: turn on flashlight; set media volume to 40%")
+        )
+        assertNull(DeviceCommandParser.parseSequence("Plan: turn on flashlight; perform an unsupported action"))
+        assertNull(DeviceCommandParser.parseSequence("Plan: turn on flashlight; set volume to 40%; open calculator; open camera; open browser"))
+    }
+
+    @Test
+    fun quotedOrHypotheticalCommandsNeverExecute() {
+        assertNull(DeviceCommandParser.parse("\\"open camera\\""))
+        assertNull(DeviceCommandParser.parse("Please say 'turn on flashlight'"))
+        assertNull(DeviceCommandParser.parse("What if I open Facebook?"))
+        assertNull(DeviceCommandParser.parse("Should I set volume to 50%?"))
     }
 }

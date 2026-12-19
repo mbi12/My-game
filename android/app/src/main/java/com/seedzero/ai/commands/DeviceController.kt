@@ -24,6 +24,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import com.seedzero.ai.accessibility.NovaAccessibilityBridge
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -46,20 +47,63 @@ import java.util.concurrent.TimeUnit
     val currentTime: String
 )
 
-data class LaunchCandidate(val label: String, val packageName: String)
-
 sealed class DeviceResult {
-    data class Success(val message: String) : DeviceResult()
-    data class NeedsPermission(val permission: String, val message: String) : DeviceResult()
-    data class NeedsSettings(val action: String, val message: String) : DeviceResult()
-    data class ChooseApp(val candidates: List<LaunchCandidate>) : DeviceResult()
-    data class Failure(val message: String) : DeviceResult()
+    abstract val message: String
+
+    data class Success(override val message: String, val bytesTransferred: Long? = null) : DeviceResult()
+    data class NeedsPermission(val permission: String, override val message: String) : DeviceResult()
+    data class NeedsSettings(val action: String, override val message: String) : DeviceResult()
+    data class ChooseApp(val candidates: List<LaunchCandidate>) : DeviceResult() {
+        override val message: String = "Choose an installed app to continue."
+    }
+    data class Files(val result: FileSearchResult) : DeviceResult() {
+        override val message: String = "Found ${result.files.size} file(s) across ${result.foldersScanned} authorized folder(s)."
+    }
+    data class AccessibilityScreen(val packageName: String, val text: String) : DeviceResult() {
+        override val message: String = "Read visible page text from $packageName."
+    }
+    data class Failure(override val message: String, val bytesAttempted: Long = 0L) : DeviceResult()
 }
 
 /** Android framework integration. No shell commands, root, server, Play Services or Internet. */
 class DeviceController(private val context: Context) {
     private val audio by lazy { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     private val camera by lazy { context.getSystemService(Context.CAMERA_SERVICE) as CameraManager }
+    private val appRegistry by lazy { AppRegistry(context) }
+    private val browserAgent by lazy { BrowserAgent(context, appRegistry) }
+    private val fileAgent by lazy { FileAgent(context) }
+
+    fun searchAuthorizedFiles(query: String): DeviceResult = fileAgent.searchAsDeviceResult(query)
+    fun createAuthorizedFolder(name: String): DeviceResult = fileAgent.createFolder(name)
+    fun openBrowser(): DeviceResult = browserAgent.openBrowser()
+    fun openUrl(url: String): DeviceResult = browserAgent.openUrl(url)
+    fun searchWeb(query: String): DeviceResult = browserAgent.searchWeb(query)
+    fun searchYouTube(query: String): DeviceResult = browserAgent.searchYouTube(query)
+
+    fun accessibilityForegroundPackage(): String? = NovaAccessibilityBridge.activePackage(context)
+
+    fun readVisibleScreen(expectedPackage: String?, waitForExternalWindow: Boolean): DeviceResult {
+        val response = NovaAccessibilityBridge.readVisibleScreen(context, expectedPackage, waitForExternalWindow)
+        val error = response.error
+        if (error != null) return DeviceResult.Failure(error)
+        val packageName = response.packageName ?: return DeviceResult.Failure("Android did not return the active app identity.")
+        val text = response.text ?: return DeviceResult.Failure("Android did not return readable page text.")
+        return DeviceResult.AccessibilityScreen(packageName, text)
+    }
+
+    fun tapVisibleText(expectedPackage: String?, waitForExternalWindow: Boolean, exactLabel: String): DeviceResult {
+        val response = NovaAccessibilityBridge.clickVisibleText(context, expectedPackage, waitForExternalWindow, exactLabel)
+        response.error?.let { return DeviceResult.Failure(it) }
+        return if (response.clickedLabel != null && response.packageName != null) {
+            DeviceResult.Success("Clicked the exact visible label “${response.clickedLabel}” in ${response.packageName}.")
+        } else DeviceResult.Failure("Android did not confirm the requested exact-label click.")
+    }
+
+    fun installedApps(): List<LaunchCandidate> = appRegistry.refresh()
+
+    fun setAppAliases(packageName: String, aliases: String): List<LaunchCandidate> = appRegistry.setAliases(packageName, aliases)
+
+    fun rememberAppChoice(query: String, packageName: String) = appRegistry.rememberChoice(query, packageName)
 
     fun snapshot(): DeviceSnapshot {
         val battery = context.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -283,7 +327,7 @@ class DeviceController(private val context: Context) {
 
     fun openCamera(): DeviceResult = start(
         Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA),
-        "Camera opened. NOVA does not capture or upload photos."
+        "Android accepted a request to open the camera. NOVA does not capture or store a photo, and Android does not expose foreground verification to this request."
     )
 
     fun openCalculator(): DeviceResult {
@@ -324,44 +368,36 @@ class DeviceController(private val context: Context) {
         }
     }
 
-    fun launchableApps(): List<LaunchCandidate> {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val manager = context.packageManager
-        val resolved = if (Build.VERSION.SDK_INT >= 33) {
-            manager.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            manager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
-        }
-        return resolved.mapNotNull { info ->
-            val packageName = info.activityInfo?.packageName ?: return@mapNotNull null
-            val label = info.loadLabel(manager)?.toString()?.trim().orEmpty()
-            if (label.isBlank() || packageName == context.packageName) null else LaunchCandidate(label, packageName)
-        }.distinctBy { it.packageName }.sortedBy { it.label.lowercase(Locale.ROOT) }
-    }
+    fun launchableApps(): List<LaunchCandidate> = appRegistry.refresh()
 
     fun launchApp(query: String): DeviceResult {
         val clean = query.trim().take(80)
         if (clean.isBlank()) return DeviceResult.Failure("Tell me which app to open.")
-        val apps = launchableApps()
-        val lower = clean.lowercase(Locale.ROOT)
-        val matches = apps.filter { it.label.lowercase(Locale.ROOT) == lower }
-            .ifEmpty { apps.filter { it.label.lowercase(Locale.ROOT).contains(lower) } }
-        if (matches.isEmpty()) return DeviceResult.Failure("I could not find a launchable app named “$clean”.")
-        if (matches.size > 1) return DeviceResult.ChooseApp(matches.take(6))
-        val intent = context.packageManager.getLaunchIntentForPackage(matches.first().packageName)
-            ?: return DeviceResult.Failure("Android has no launch intent for ${matches.first().label}.")
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return start(intent, "${matches.first().label} opened.")
+        val apps = appRegistry.refresh()
+        return when (val resolution = appRegistry.resolve(clean, apps)) {
+            AppResolution.Missing -> DeviceResult.Failure("I could not find an accessible launchable app named “$clean”. Apps inside GBox or other containers may not be directly visible to Android.")
+            is AppResolution.Choose -> DeviceResult.ChooseApp(resolution.apps.take(8))
+            is AppResolution.Found -> launchCandidate(resolution.app)
+        }
     }
 
-    fun launchPackage(packageName: String): DeviceResult {
-        val candidate = launchableApps().firstOrNull { it.packageName == packageName }
-            ?: return DeviceResult.Failure("That application is no longer available.")
-        val intent = context.packageManager.getLaunchIntentForPackage(candidate.packageName)
+    fun launchPackage(packageName: String, requestedName: String? = null, rememberChoice: Boolean = false): DeviceResult {
+        val candidate = appRegistry.refresh().firstOrNull { it.packageName == packageName }
+            ?: return DeviceResult.Failure("That application is no longer visible or launchable.")
+        if (rememberChoice && !requestedName.isNullOrBlank()) appRegistry.rememberChoice(requestedName, packageName)
+        return launchCandidate(candidate)
+    }
+
+    private fun launchCandidate(candidate: LaunchCandidate): DeviceResult {
+        val intent = if (candidate.activityName.isNotBlank()) {
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClassName(candidate.packageName, candidate.activityName)
+        } else context.packageManager.getLaunchIntentForPackage(candidate.packageName)
             ?: return DeviceResult.Failure("Android has no launch intent for ${candidate.label}.")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return start(intent, "${candidate.label} opened.")
+        val result = start(intent, "Android accepted a launch request for ${candidate.label}. NOVA cannot verify that it stayed in the foreground.")
+        if (result is DeviceResult.Success) appRegistry.markLaunchRequested(candidate.packageName)
+        return result
     }
 
     private fun start(intent: Intent, success: String): DeviceResult = try {

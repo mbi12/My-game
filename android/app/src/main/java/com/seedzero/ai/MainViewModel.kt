@@ -15,9 +15,16 @@ import com.seedzero.ai.ai.NativeGenerationMetrics
 import com.seedzero.ai.ai.PromptBuilder
 import com.seedzero.ai.commands.ActionExecution
 import com.seedzero.ai.commands.ActionPlan
+import com.seedzero.ai.accessibility.NovaAccessibilityBridge
 import com.seedzero.ai.commands.ActionRouter
 import com.seedzero.ai.commands.DeviceController
+import com.seedzero.ai.commands.FileAgent
+import com.seedzero.ai.commands.DuplicateFileGroup
 import com.seedzero.ai.commands.DeviceSnapshot
+import com.seedzero.ai.commands.ExecutionMode
+import com.seedzero.ai.commands.ExecutionPolicyManager
+import com.seedzero.ai.commands.AuthorizedFolder
+import com.seedzero.ai.commands.ManagedFile
 import com.seedzero.ai.commands.LaunchCandidate
 import com.seedzero.ai.commands.MessageRoute
 import com.seedzero.ai.commands.MessageRouteContext
@@ -35,6 +42,8 @@ import com.seedzero.ai.data.LegacyImportPlan
 import com.seedzero.ai.data.MemoryRecord
 import com.seedzero.ai.data.StoredDocument
 import com.seedzero.ai.data.StoredRoutine
+import com.seedzero.ai.voice.OfflineSpeechModelInfo
+import com.seedzero.ai.voice.VoskModelStore
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -43,6 +52,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -55,7 +65,16 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
- data class MainUiState(
+data class FileOperationProgress(
+    val completedFiles: Int,
+    val totalFiles: Int,
+    val currentFileName: String,
+    val bytesProcessed: Long,
+    val expectedBytes: Long?,
+    val operation: String
+)
+
+data class MainUiState(
     val screen: AppScreen = AppScreen.CHAT,
     val conversations: List<Conversation> = emptyList(),
     val selectedConversationId: Long = 0,
@@ -79,6 +98,26 @@ import kotlinx.coroutines.withContext
     val actionPlan: ActionPlan? = null,
     val actionRequest: String = "",
     val actionBusy: Boolean = false,
+    val actionConfirmationRequired: Boolean = true,
+    val executionMode: ExecutionMode = ExecutionMode.MANUAL,
+    val installedApps: List<LaunchCandidate> = emptyList(),
+    val authorizedFolders: List<AuthorizedFolder> = emptyList(),
+    val fileResults: List<ManagedFile> = emptyList(),
+    val duplicateFileGroups: List<DuplicateFileGroup> = emptyList(),
+    val duplicateSearchComplete: Boolean = false,
+    val selectedFileUris: Set<String> = emptySet(),
+    val fileQuery: String = "",
+    val fileSearchContents: Boolean = false,
+    val fileOperationBusy: Boolean = false,
+    val fileOperationProgress: FileOperationProgress? = null,
+    val filePreview: Pair<String, String>? = null,
+    val offlineSpeechModel: OfflineSpeechModelInfo? = null,
+    val speechModelInUse: Boolean = false,
+    val accessibilityConsentAccepted: Boolean = false,
+    val accessibilityServiceEnabled: Boolean = false,
+    val importingSpeechModel: Boolean = false,
+    val deletingSpeechModel: Boolean = false,
+    val speechModelImportBytes: Long = 0,
     val modelMaintenanceBusy: Boolean = false,
     val actionPermission: String? = null,
     val actionSettings: String? = null,
@@ -99,7 +138,7 @@ import kotlinx.coroutines.withContext
     val searchResults: List<Pair<Conversation, ChatMessage>> = emptyList()
 )
 
-enum class AppScreen { CHAT, HISTORY, MEMORY, DOCUMENTS, ROUTINES, DEVICE, MODELS, SETTINGS }
+enum class AppScreen { CHAT, HISTORY, MEMORY, DOCUMENTS, FILES, ROUTINES, DEVICE, MODELS, SETTINGS }
 
 /** Lifecycle-aware owner for every persistent assistant feature. */
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -108,10 +147,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val engine = LlamaEngine()
     private val modelManager = ModelManager(application, engine)
     private val device = DeviceController(application)
+    private val executionPolicy = ExecutionPolicyManager(application)
+    private val fileAgent = FileAgent(application)
+    private val voskModelStore = VoskModelStore(application)
     private val actionRouter = ActionRouter(device, store)
     private val messageRouter = MessageRouter(actionRouter, store)
     private val promptBuilder = PromptBuilder(store)
-    private val mutableState = MutableStateFlow(MainUiState(settings = preferences.settings.value))
+    private val mutableState = MutableStateFlow(MainUiState(settings = preferences.settings.value, executionMode = executionPolicy.mode()))
     val state: StateFlow<MainUiState> = mutableState.asStateFlow()
     @Volatile private var generationJob: Job? = null
     @Volatile private var messageProcessingJob: Job? = null
@@ -119,6 +161,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var documentImportJob: Job? = null
     @Volatile private var memoryUnloadJob: Job? = null
     @Volatile private var modelIdleUnloadJob: Job? = null
+    @Volatile private var fileOperationJob: Job? = null
+    @Volatile private var speechModelImportJob: Job? = null
+    @Volatile private var speechModelStoreRevision = 0L
+    private var speechModelUseSessionId: Long? = null
     private val submissionInFlight = AtomicBoolean(false)
     private var confirmedMemory: String? = null
 
@@ -129,7 +175,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun navigate(screen: AppScreen) {
         mutableState.update { it.copy(screen = screen, statusMessage = "", statusIsError = false) }
-        if (screen == AppScreen.DEVICE) refreshDevice()
+        if (screen == AppScreen.DEVICE) { refreshDevice(); refreshApps(); refreshRoutines() }
+        if (screen == AppScreen.FILES) refreshAuthorizedFolders()
         if (screen == AppScreen.MEMORY) refreshMemories()
         if (screen == AppScreen.DOCUMENTS) refreshDocuments()
         if (screen == AppScreen.ROUTINES) refreshRoutines()
@@ -156,6 +203,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             actionPlan = null,
             actionRequest = "",
             actionBusy = false,
+            actionConfirmationRequired = true,
             actionPermission = null,
             actionSettings = null,
             actionAuthorizationStarted = false,
@@ -219,9 +267,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             setStatus("This message is already being processed.", false)
             return
         }
-        if (initial.actionBusy || initial.importingModel || initial.modelMaintenanceBusy || initial.benchmarking) {
+        if (initial.actionBusy || initial.importingModel || initial.importingSpeechModel || initial.deletingSpeechModel ||
+            initial.importingDocument || initial.fileOperationBusy || initial.modelMaintenanceBusy || initial.benchmarking) {
             submissionInFlight.set(false)
-            setStatus("Wait for the current Android or model operation to finish before sending another message.", false)
+            setStatus("Wait for the current Android, file, document, or model operation to finish before sending another message.", false)
             return
         }
 
@@ -293,16 +342,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         statusIsError = false
                     ) }
                     when (route) {
-                        is MessageRoute.DeviceAction -> mutableState.update { it.copy(
-                            actionPlan = route.plan,
-                            actionRequest = text,
-                            actionBusy = false,
-                            actionPermission = null,
-                            actionSettings = null,
-                            actionAuthorizationStarted = false,
-                            actionChoices = emptyList(),
-                            routineNextIndex = 0
-                        ) }
+                        is MessageRoute.DeviceAction -> {
+                            val policy = executionPolicy.automaticDecision(route.plan, state.value.executionMode)
+                            val autoRun = policy.automatic
+                            mutableState.update { it.copy(
+                                actionPlan = route.plan,
+                                actionRequest = text,
+                                actionBusy = false,
+                                actionConfirmationRequired = !autoRun,
+                                actionPermission = null,
+                                actionSettings = null,
+                                actionAuthorizationStarted = false,
+                                actionChoices = emptyList(),
+                                routineNextIndex = 0,
+                                statusMessage = if (autoRun) "" else policy.reason.takeIf { state.value.executionMode != ExecutionMode.MANUAL }.orEmpty(),
+                                statusIsError = false
+                            ) }
+                            if (autoRun) performConfirmedAction(route.plan, 0)
+                        }
                         is MessageRoute.ResolveDeviceConfirmation -> if (route.confirm) confirmDeviceAction() else cancelDeviceAction()
                         is MessageRoute.ResolveMemoryConfirmation -> if (route.confirm) confirmRemember() else cancelRemember()
                         is MessageRoute.ResolveForgetAllConfirmation -> if (route.confirm) confirmForgetAll() else cancelForgetAll()
@@ -611,12 +668,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshAccessibilityStatus() {
+        val app = getApplication<Application>()
+        mutableState.update { it.copy(
+            accessibilityConsentAccepted = NovaAccessibilityBridge.isConsentAccepted(app),
+            accessibilityServiceEnabled = NovaAccessibilityBridge.isServiceEnabled(app)
+        ) }
+    }
+
+    fun setAccessibilityConsent(accepted: Boolean) {
+        NovaAccessibilityBridge.setConsentAccepted(getApplication(), accepted)
+        refreshAccessibilityStatus()
+    }
+
+    fun openDownloads() {
+        try {
+            getApplication<Application>().startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (error: Exception) {
+            mutableState.update { it.copy(statusMessage = "Android could not open Downloads. Use your device's file manager instead.", statusIsError = true) }
+        }
+    }
+
+    fun openAccessibilitySettings() {
+        try {
+            getApplication<Application>().startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (error: Exception) {
+            mutableState.update { it.copy(statusMessage = error.message ?: "Could not open Android accessibility settings.", statusIsError = true) }
+        }
+    }
+
     fun onHostResumed() {
+        refreshAccessibilityStatus()
         val current = state.value
-        if (!current.actionAuthorizationStarted || current.actionPlan == null) return
+        if (current.actionPlan == null || !current.actionAuthorizationStarted) return
+        // Returning from Android settings is never treated as consent to apply the change.
         mutableState.update { it.copy(
             actionAuthorizationStarted = false,
             actionSettings = null,
+            actionConfirmationRequired = true,
             statusMessage = "Review the action again, then tap Confirm and run to apply it.",
             statusIsError = false
         ) }
@@ -655,7 +744,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val history = try {
             if (plan.action !is com.seedzero.ai.commands.DeviceAction.Routine) {
-                store.logAction(state.value.actionRequest, "chat", result.message, if (result.succeeded) "completed" else "failed")
+                store.logAction(state.value.actionRequest, "chat", result.historyMessage ?: result.message, if (result.succeeded) "completed" else "failed")
             }
             store.actionHistory()
         } catch (_: Exception) { state.value.actionHistory }
@@ -663,6 +752,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             actionPlan = null,
             actionRequest = "",
             actionBusy = false,
+            actionConfirmationRequired = true,
             actionPermission = null,
             actionSettings = null,
             actionAuthorizationStarted = false,
@@ -670,6 +760,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             routineNextIndex = null,
             statusMessage = result.message,
             statusIsError = !result.succeeded,
+            fileResults = if (plan.action is com.seedzero.ai.commands.DeviceAction.FileSearch) result.fileResults.orEmpty() else result.fileResults ?: it.fileResults,
+            fileQuery = (plan.action as? com.seedzero.ai.commands.DeviceAction.FileSearch)?.query ?: it.fileQuery,
+            fileSearchContents = if (plan.action is com.seedzero.ai.commands.DeviceAction.FileSearch) false else it.fileSearchContents,
             actionHistory = history
         ) }
     }
@@ -683,7 +776,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 store.logAction(state.value.actionRequest, "chat", message, "permission denied")
                 store.actionHistory()
             } catch (_: Exception) { state.value.actionHistory }
-            mutableState.update { it.copy(actionPlan = null, actionRequest = "", actionPermission = null, actionAuthorizationStarted = false, actionChoices = emptyList(), statusMessage = message, statusIsError = false, routineNextIndex = null, actionHistory = history) }
+            mutableState.update { it.copy(actionPlan = null, actionRequest = "", actionConfirmationRequired = true, actionPermission = null, actionAuthorizationStarted = false, actionChoices = emptyList(), statusMessage = message, statusIsError = false, routineNextIndex = null, actionHistory = history) }
         }
     }
 
@@ -706,16 +799,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (request.isNotBlank()) store.logAction(request, "chat", "Cancelled before the action was applied.", "cancelled")
             store.actionHistory()
         } catch (_: Exception) { state.value.actionHistory }
-        mutableState.update { it.copy(actionPlan = null, actionRequest = "", actionBusy = false, actionPermission = null, actionSettings = null, actionAuthorizationStarted = false, actionChoices = emptyList(), routineNextIndex = null, actionHistory = history, statusMessage = "Cancelled. No pending device action was run.", statusIsError = false) }
+        mutableState.update { it.copy(actionPlan = null, actionRequest = "", actionBusy = false, actionConfirmationRequired = true, actionPermission = null, actionSettings = null, actionAuthorizationStarted = false, actionChoices = emptyList(), routineNextIndex = null, actionHistory = history, statusMessage = "Cancelled. No pending device action was run.", statusIsError = false) }
     }
 
-    fun chooseActionApp(packageName: String) {
+    fun chooseActionApp(packageName: String, rememberChoice: Boolean = false) {
         if (state.value.actionBusy || state.value.generating) return
         val plan = state.value.actionPlan ?: return
         val nextIndex = state.value.routineNextIndex
         mutableState.update { it.copy(actionBusy = true, actionChoices = emptyList()) }
         viewModelScope.launch(Dispatchers.IO) {
-            val result = try { actionRouter.chooseApp(packageName, plan, nextIndex) }
+            val result = try { actionRouter.chooseApp(packageName, plan, nextIndex, rememberChoice) }
             catch (error: Exception) { ActionExecution(error.message ?: "Android could not open that app.", false) }
             withContext(Dispatchers.Main) { handleActionResult(plan, nextIndex ?: 0, result) }
         }
@@ -765,7 +858,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importModel(uri: Uri) {
-        if (state.value.importingModel || state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
+        if (state.value.importingModel || state.value.importingSpeechModel || state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.modelMaintenanceBusy || state.value.actionPlan != null || state.value.fileOperationBusy) return
         mutableState.update { it.copy(importingModel = true, importProgress = ModelImportProgress(0, 0), statusMessage = "", statusIsError = false) }
         modelImportJob = viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -791,7 +884,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadModel() {
-        if (state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null || !modelManager.hasModel()) return
+        if (state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.importingModel || state.value.importingSpeechModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null || !modelManager.hasModel()) return
         engine.beginGenerationRequest()
         modelIdleUnloadJob?.cancel()
         mutableState.update { it.copy(actionBusy = true, statusMessage = "Loading model into RAM…", statusIsError = false) }
@@ -810,7 +903,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun unloadModel() {
-        if (state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
+        if (state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.importingModel || state.value.importingSpeechModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
         modelIdleUnloadJob?.cancel()
         mutableState.update { it.copy(actionBusy = true, statusMessage = "Unloading model…", statusIsError = false) }
         viewModelScope.launch(Dispatchers.IO) {
@@ -820,7 +913,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteModel() {
-        if (state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
+        if (state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.importingModel || state.value.importingSpeechModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
         modelIdleUnloadJob?.cancel()
         mutableState.update { it.copy(actionBusy = true) }
         viewModelScope.launch(Dispatchers.IO) {
@@ -844,7 +937,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun benchmarkModel() {
         val current = state.value
-        if (current.generating || current.processingMessage || current.benchmarking || current.actionBusy || current.importingModel || current.modelMaintenanceBusy || current.actionPlan != null || !modelManager.hasModel()) return
+        if (current.generating || current.processingMessage || current.benchmarking || current.actionBusy || current.importingModel || current.importingSpeechModel || current.modelMaintenanceBusy || current.actionPlan != null || !modelManager.hasModel()) return
         engine.beginGenerationRequest()
         modelIdleUnloadJob?.cancel()
         mutableState.update { it.copy(benchmarking = true, benchmarkResults = emptyList(), benchmarkRecommendation = null, statusMessage = "Loading the model if needed, then measuring 2, 3 and 4 CPU threads…", statusIsError = false) }
@@ -893,7 +986,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         modelIdleUnloadJob = viewModelScope.launch {
             delay(timeout * 1_000L)
             val current = state.value
-            if (current.generating || current.processingMessage || current.benchmarking || current.actionBusy || current.importingModel || current.modelMaintenanceBusy) {
+            if (current.generating || current.processingMessage || current.benchmarking || current.actionBusy || current.importingModel || current.importingSpeechModel || current.modelMaintenanceBusy) {
                 scheduleModelIdleUnload()
                 return@launch
             }
@@ -1022,6 +1115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteRoutine(routine: StoredRoutine) {
+        executionPolicy.revokeRoutine(routine.name, routine.commands)
         store.deleteRoutine(routine.id)
         mutableState.update { it.copy(routines = store.routines(), statusMessage = "Routine deleted.", statusIsError = false) }
     }
@@ -1080,6 +1174,633 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         catch (error: Exception) { setStatus(error.message ?: "Could not read Android device status.", true) }
     }
 
+    fun setExecutionMode(mode: ExecutionMode) {
+        executionPolicy.setMode(mode)
+        mutableState.update { it.copy(executionMode = mode, statusMessage = "${mode.title} saved on this device.", statusIsError = false) }
+    }
+
+    fun refreshApps() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val apps = try { device.installedApps() } catch (_: Exception) { emptyList() }
+            withContext(Dispatchers.Main) { mutableState.update { it.copy(installedApps = apps) } }
+        }
+    }
+
+    fun setAppAliases(packageName: String, aliases: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val apps = device.setAppAliases(packageName, aliases)
+                withContext(Dispatchers.Main) { mutableState.update { it.copy(installedApps = apps, statusMessage = "Application aliases saved locally.", statusIsError = false) } }
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) { setStatus(error.message ?: "Could not save application aliases.", true) }
+            }
+        }
+    }
+
+    fun setPreferredApp(query: String, packageName: String) {
+        device.rememberAppChoice(query, packageName)
+        setStatus("${query.replaceFirstChar { it.uppercase() }} preference saved for this installed app.", false)
+    }
+
+    fun offlineSpeechModelPath(): String? = voskModelStore.modelDirectory()?.absolutePath
+
+    fun setSpeechModelInUse(sessionId: Long, inUse: Boolean) {
+        if (inUse) {
+            speechModelUseSessionId = sessionId
+            mutableState.update { it.copy(speechModelInUse = true) }
+        } else if (speechModelUseSessionId == sessionId) {
+            speechModelUseSessionId = null
+            mutableState.update { it.copy(speechModelInUse = false) }
+        }
+    }
+
+    fun refreshOfflineSpeechModel() {
+        val revision = speechModelStoreRevision
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = try { voskModelStore.info() } catch (_: Exception) { null }
+            withContext(Dispatchers.Main) {
+                if (revision == speechModelStoreRevision && !state.value.importingSpeechModel && !state.value.deletingSpeechModel) {
+                    mutableState.update { it.copy(offlineSpeechModel = info) }
+                }
+            }
+        }
+    }
+
+    fun importOfflineSpeechModel(uri: Uri) {
+        if (state.value.importingSpeechModel || state.value.deletingSpeechModel || state.value.speechModelInUse || state.value.importingModel || state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.modelMaintenanceBusy || state.value.actionPlan != null || state.value.fileOperationBusy) return
+        speechModelStoreRevision++
+        mutableState.update { it.copy(importingSpeechModel = true, speechModelImportBytes = 0, statusMessage = "Importing and checking the local Vosk model ZIP…", statusIsError = false) }
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            val currentJob = coroutineContext[Job]
+            var completedInfo: OfflineSpeechModelInfo? = null
+            try {
+                val info = voskModelStore.importZip(
+                    uri,
+                    ensureActive = { currentJob?.ensureActive() },
+                    onProgress = { bytes -> mutableState.update { it.copy(speechModelImportBytes = bytes) } }
+                )
+                completedInfo = info
+                withContext(Dispatchers.Main) {
+                    speechModelStoreRevision++
+                    mutableState.update { it.copy(
+                        importingSpeechModel = false,
+                        speechModelImportBytes = info.sizeBytes,
+                        offlineSpeechModel = info,
+                        statusMessage = "Imported ${info.name} (${formatBytes(info.sizeBytes)}). ZIP structure was validated; native Vosk compatibility is checked when recognition starts.",
+                        statusIsError = false
+                    ) }
+                }
+            } catch (cancelled: CancellationException) {
+                val info = completedInfo ?: try { voskModelStore.info() } catch (_: Exception) { null }
+                val message = if (completedInfo != null) {
+                    "Vosk model import completed as cancellation was requested; the newly validated model is active."
+                } else {
+                    "Vosk model import cancelled before replacement. The previously imported model was kept."
+                }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    speechModelStoreRevision++
+                    mutableState.update { it.copy(importingSpeechModel = false, offlineSpeechModel = info, statusMessage = message, statusIsError = false) }
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                val info = try { voskModelStore.info() } catch (_: Exception) { null }
+                withContext(Dispatchers.Main) {
+                    speechModelStoreRevision++
+                    mutableState.update { it.copy(importingSpeechModel = false, offlineSpeechModel = info, statusMessage = error.message ?: "Vosk model import failed.", statusIsError = true) }
+                }
+            } finally {
+                if (speechModelImportJob === currentJob) speechModelImportJob = null
+            }
+        }
+        speechModelImportJob = job
+    }
+
+    fun cancelOfflineSpeechModelImport() {
+        speechModelImportJob?.cancel(CancellationException("Speech model import cancelled by the user."))
+    }
+
+    fun deleteOfflineSpeechModel() {
+        val current = state.value
+        if (current.importingSpeechModel || current.deletingSpeechModel || current.speechModelInUse || current.generating || current.processingMessage || current.importingModel || current.benchmarking || current.actionBusy || current.modelMaintenanceBusy || current.fileOperationBusy || current.actionPlan != null) return
+        speechModelStoreRevision++
+        mutableState.update { it.copy(deletingSpeechModel = true, statusMessage = "Removing the local Vosk model…", statusIsError = false) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                check(voskModelStore.removeModel()) { "Android could not remove the local Vosk model." }
+                withContext(Dispatchers.Main) {
+                    speechModelStoreRevision++
+                    mutableState.update { it.copy(deletingSpeechModel = false, offlineSpeechModel = null, statusMessage = "Local Vosk speech model removed. No audio or conversation history was changed.", statusIsError = false) }
+                }
+            } catch (error: Exception) {
+                val info = try { voskModelStore.info() } catch (_: Exception) { null }
+                withContext(Dispatchers.Main) {
+                    speechModelStoreRevision++
+                    mutableState.update { it.copy(deletingSpeechModel = false, offlineSpeechModel = info, statusMessage = error.message ?: "Could not remove the local Vosk model.", statusIsError = true) }
+                }
+            }
+        }
+    }
+
+    fun setRoutineTrusted(routine: StoredRoutine, trusted: Boolean) {
+        val decision = if (trusted) executionPolicy.authorizeRoutine(routine.name, routine.commands).also {
+            if (!it.automatic) executionPolicy.revokeRoutine(routine.name, routine.commands)
+        } else {
+            executionPolicy.revokeRoutine(routine.name, routine.commands)
+            com.seedzero.ai.commands.PolicyDecision(true, "Automatic authorization removed for ${routine.name}.")
+        }
+        mutableState.update { it.copy(
+            routines = store.routines().map { item -> item.copy(trusted = executionPolicy.isRoutineAuthorized(item.name, item.commands)) },
+            statusMessage = decision.reason,
+            statusIsError = !decision.automatic
+        ) }
+    }
+
+    fun authorizeFolder(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                fileAgent.authorizeTree(uri)
+                val folders = fileAgent.authorizedFolders()
+                withContext(Dispatchers.Main) { mutableState.update { it.copy(authorizedFolders = folders, statusMessage = "Folder access saved. NOVA will search only these selected locations.", statusIsError = false) } }
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) { setStatus(error.message ?: "Could not authorize this folder.", true) }
+            }
+        }
+    }
+
+    fun revokeFolder(folder: AuthorizedFolder) {
+        if (state.value.fileOperationBusy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            fileAgent.revoke(folder.uri)
+            val folders = fileAgent.authorizedFolders()
+            withContext(Dispatchers.Main) {
+                mutableState.update {
+                    it.copy(
+                        authorizedFolders = folders,
+                        fileResults = it.fileResults.filterNot { result -> result.rootUri == folder.uri },
+                        duplicateFileGroups = emptyList(),
+                        duplicateSearchComplete = false,
+                        selectedFileUris = emptySet(),
+                        filePreview = null,
+                        statusMessage = "Folder access revoked. Refresh the search to inspect remaining authorized folders.",
+                        statusIsError = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun searchFiles(query: String, searchContents: Boolean = false) {
+        val clean = query.trim().take(160)
+        if (clean.isBlank() || state.value.fileOperationBusy) return
+        mutableState.update {
+            it.copy(
+                fileOperationBusy = true,
+                fileOperationProgress = null,
+                duplicateFileGroups = emptyList(),
+                duplicateSearchComplete = false,
+                fileQuery = clean,
+                fileSearchContents = searchContents,
+                fileResults = emptyList(),
+                selectedFileUris = emptySet(),
+                statusMessage = if (searchContents) "Searching authorized text-file contents locally…" else "Searching authorized folders…",
+                statusIsError = false
+            )
+        }
+        launchFileOperation {
+            val operationJob = coroutineContext[Job]
+            try {
+                if (searchContents) {
+                    val result = fileAgent.searchContents(
+                        query = clean,
+                        ensureActive = { operationJob?.ensureActive() },
+                        onProgress = { progress ->
+                            mutableState.update {
+                                it.copy(
+                                    fileOperationProgress = FileOperationProgress(
+                                        progress.completedFiles,
+                                        progress.totalFiles,
+                                        progress.currentFileName,
+                                        progress.bytesRead,
+                                        progress.expectedBytes,
+                                        "Searching contents"
+                                    )
+                                )
+                            }
+                        }
+                    )
+                    val summary = "Found ${result.files.size} file(s) containing the query after reading ${formatBytes(result.bytesRead)} across ${result.filesSearched} of ${result.filesConsidered} eligible text file(s). Skipped ${result.filesSkipped}; scanned ${result.entriesScanned} entries. Local search is limited to ${formatBytes(FileAgent.MAX_CONTENT_SEARCH_FILE_BYTES)} per file and ${formatBytes(FileAgent.MAX_CONTENT_SEARCH_BATCH_BYTES)} total."
+                    withContext(NonCancellable + Dispatchers.Main) {
+                        mutableState.update { it.copy(fileOperationBusy = false, fileOperationProgress = null, fileResults = result.files, statusMessage = summary, statusIsError = false) }
+                    }
+                } else {
+                    val result = fileAgent.search(clean) { operationJob?.ensureActive() }
+                    withContext(NonCancellable + Dispatchers.Main) {
+                        mutableState.update { it.copy(fileOperationBusy = false, fileOperationProgress = null, fileResults = result.files, statusMessage = "Found ${result.files.size} matches across ${result.foldersScanned} authorized folders (scanned ${result.filesScanned} entries).", statusIsError = false) }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable + Dispatchers.Main) { mutableState.update { it.copy(fileOperationBusy = false, fileOperationProgress = null, statusMessage = "File search cancelled.", statusIsError = false) } }
+                throw cancelled
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) { mutableState.update { it.copy(fileOperationBusy = false, fileOperationProgress = null, statusMessage = error.message ?: "File search failed.", statusIsError = true) } }
+            }
+        }
+    }
+
+    private fun refreshCurrentFileResults(ensureActive: () -> Unit = {}): List<ManagedFile> {
+        val current = state.value
+        if (current.fileQuery.isBlank()) return emptyList()
+        return if (current.fileSearchContents) {
+            fileAgent.searchContents(current.fileQuery, ensureActive).files
+        } else {
+            fileAgent.search(current.fileQuery, ensureActive).files
+        }
+    }
+
+    fun findDuplicateFiles() {
+        if (state.value.fileOperationBusy) return
+        mutableState.update {
+            it.copy(
+                fileOperationBusy = true,
+                fileOperationProgress = null,
+                duplicateFileGroups = emptyList(),
+                duplicateSearchComplete = false,
+                statusMessage = "Hashing eligible files in authorized folders…",
+                statusIsError = false
+            )
+        }
+        launchFileOperation {
+            val operationJob = coroutineContext[Job]
+            val scan = fileAgent.findDuplicates(
+                ensureActive = { operationJob?.ensureActive() },
+                onProgress = { progress ->
+                    mutableState.update {
+                        it.copy(
+                            fileOperationProgress = FileOperationProgress(
+                                progress.completedFiles,
+                                progress.totalFiles,
+                                progress.currentFileName,
+                                progress.bytesHashed,
+                                progress.expectedBytes,
+                                "Hashing"
+                            )
+                        )
+                    }
+                }
+            )
+            val groups = scan.groups
+                .sortedBy { it.files.firstOrNull()?.name.orEmpty().lowercase(Locale.ROOT) }
+            val results = groups.flatMap { it.files }.distinctBy { it.uri }
+            withContext(NonCancellable + Dispatchers.Main) {
+                mutableState.update {
+                    it.copy(
+                        fileOperationBusy = false,
+                        fileOperationProgress = null,
+                        fileQuery = "all files",
+                        fileSearchContents = false,
+                        fileResults = results,
+                        duplicateFileGroups = groups,
+                        duplicateSearchComplete = true,
+                        selectedFileUris = emptySet(),
+                        statusMessage = "Found ${groups.size} potential duplicate group(s). Fully hashed ${scan.filesHashed} of ${scan.filesConsidered} returned files (${formatBytes(scan.bytesHashed)} processed); skipped ${scan.filesSkipped}. Each file is limited to ${formatBytes(FileAgent.MAX_HASH_BYTES)} and the total hash budget is ${formatBytes(FileAgent.MAX_HASH_BATCH_BYTES)} across at most ${FileAgent.MAX_RESULTS} returned files (${scan.entriesScanned} entries scanned). Review each group before deleting.",
+                        statusIsError = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun createFileFolder(name: String, targetRootUri: String? = null) {
+        if (state.value.fileOperationBusy) return
+        mutableState.update { it.copy(fileOperationBusy = true, fileOperationProgress = null, duplicateFileGroups = emptyList(), duplicateSearchComplete = false) }
+        launchFileOperation {
+            val operationJob = coroutineContext[Job]
+            operationJob?.ensureActive()
+            val result = fileAgent.createFolder(name, targetRootUri)
+            withContext(NonCancellable + Dispatchers.Main) { mutableState.update { it.copy(fileOperationBusy = false, statusMessage = result.message, statusIsError = result !is com.seedzero.ai.commands.DeviceResult.Success) } }
+        }
+    }
+
+    fun toggleFileSelection(file: ManagedFile) {
+        mutableState.update { current -> current.copy(selectedFileUris = if (file.uri in current.selectedFileUris) current.selectedFileUris - file.uri else current.selectedFileUris + file.uri) }
+    }
+
+    fun clearFileSelection() { mutableState.update { it.copy(selectedFileUris = emptySet()) } }
+
+    fun cancelFileOperation() {
+        fileOperationJob?.cancel(CancellationException("File operation cancelled by the user."))
+    }
+
+    private fun launchFileOperation(block: suspend () -> Unit) {
+        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            try {
+                currentJob?.ensureActive()
+                block()
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { current ->
+                        if (current.fileOperationBusy || current.fileOperationProgress != null) current.copy(fileOperationBusy = false, fileOperationProgress = null, statusMessage = "File operation cancelled.", statusIsError = false) else current
+                    }
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { it.copy(fileOperationBusy = false, fileOperationProgress = null, statusMessage = error.message ?: "File operation failed.", statusIsError = true) }
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update {
+                        if (it.fileOperationBusy || it.fileOperationProgress != null) it.copy(fileOperationBusy = false, fileOperationProgress = null) else it
+                    }
+                }
+                if (fileOperationJob === currentJob) fileOperationJob = null
+            }
+        }
+        fileOperationJob = job
+        job.start()
+    }
+
+    fun deleteSelectedFiles() {
+        val selected = state.value.selectedFileUris.toList()
+        if (selected.isEmpty() || state.value.fileOperationBusy) return
+        mutableState.update { it.copy(fileOperationBusy = true, fileOperationProgress = null, duplicateFileGroups = emptyList(), duplicateSearchComplete = false, statusMessage = "Deleting selected files…", statusIsError = false) }
+        launchFileOperation {
+            val operationJob = coroutineContext[Job]
+            val results = ArrayList<com.seedzero.ai.commands.DeviceResult>()
+            try {
+                selected.forEach { uri -> operationJob?.ensureActive(); results += fileAgent.deleteSelected(uri) }
+                val succeeded = results.count { it is com.seedzero.ai.commands.DeviceResult.Success }
+                val errors = results.filterNot { it is com.seedzero.ai.commands.DeviceResult.Success }.joinToString(" ") { it.message }
+                val refreshed = refreshCurrentFileResults { operationJob?.ensureActive() }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { it.copy(
+                        fileOperationBusy = false,
+                        fileResults = refreshed,
+                        selectedFileUris = emptySet(),
+                        statusMessage = "Deleted $succeeded of ${selected.size} selected file(s). $errors".trim(),
+                        statusIsError = succeeded != selected.size
+                    ) }
+                }
+            } catch (cancelled: CancellationException) {
+                val succeeded = results.count { it is com.seedzero.ai.commands.DeviceResult.Success }
+                val refreshed = try { refreshCurrentFileResults() } catch (_: Exception) { emptyList() }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { it.copy(
+                        fileOperationBusy = false,
+                        fileResults = refreshed,
+                        selectedFileUris = emptySet(),
+                        statusMessage = "Cancelled after deleting $succeeded of ${selected.size} selected file(s). Completed deletions cannot be undone.",
+                        statusIsError = succeeded > 0
+                    ) }
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                val succeeded = results.count { it is com.seedzero.ai.commands.DeviceResult.Success }
+                withContext(Dispatchers.Main) {
+                    mutableState.update { it.copy(
+                        fileOperationBusy = false,
+                        selectedFileUris = emptySet(),
+                        statusMessage = "Delete operation stopped after deleting $succeeded of ${selected.size} file(s): ${error.message ?: "unknown error"}",
+                        statusIsError = true
+                    ) }
+                }
+            }
+        }
+    }
+
+    fun copySelectedFiles(destinationRootUri: String, move: Boolean = false) {
+        val selected = state.value.selectedFileUris.toList()
+        if (selected.isEmpty() || state.value.fileOperationBusy) return
+        mutableState.update {
+            it.copy(
+                fileOperationBusy = true,
+                duplicateFileGroups = emptyList(),
+                duplicateSearchComplete = false,
+                fileOperationProgress = FileOperationProgress(0, selected.size, "Preparing files", 0L, null, if (move) "Moving" else "Copying"),
+                statusMessage = if (move) "Moving selected files…" else "Copying selected files…",
+                statusIsError = false
+            )
+        }
+        launchFileOperation {
+            val operationJob = coroutineContext[Job]
+            val results = ArrayList<com.seedzero.ai.commands.DeviceResult>()
+            val metadataByUri = state.value.fileResults.associateBy { it.uri }
+            var batchBytesRemaining = FileAgent.MAX_COPY_BATCH_BYTES
+            try {
+                val preflight = fileAgent.preflightCopy(selected, destinationRootUri) { operationJob?.ensureActive() }
+                if (!preflight.canProceed) {
+                    withContext(NonCancellable + Dispatchers.Main) {
+                        mutableState.update {
+                            it.copy(
+                                fileOperationBusy = false,
+                                fileOperationProgress = null,
+                                statusMessage = "${if (move) "Move" else "Copy"} preflight stopped before any files were written: ${preflight.issues.joinToString(" ")}",
+                                statusIsError = true
+                            )
+                        }
+                    }
+                    return@launchFileOperation
+                }
+                val unknownSizeNote = if (preflight.unknownSizeFiles > 0) " ${preflight.unknownSizeFiles} file(s) have unknown size; the streaming limits still apply." else ""
+                mutableState.update {
+                    it.copy(
+                        fileOperationProgress = FileOperationProgress(0, selected.size, "Preflight complete", 0L, null, if (move) "Moving" else "Copying"),
+                        statusMessage = "Preflight passed for ${preflight.fileCount} file(s), with ${formatBytes(preflight.knownBytes)} in reported sizes.$unknownSizeNote SAF does not expose a reliable generic free-space estimate; provider storage errors can still stop the transfer."
+                    )
+                }
+                for ((index, uri) in selected.withIndex()) {
+                    operationJob?.ensureActive()
+                    if (batchBytesRemaining <= 0L) {
+                        results += com.seedzero.ai.commands.DeviceResult.Failure(
+                            "NOVA's ${formatBytes(FileAgent.MAX_COPY_BATCH_BYTES)} total copy/move limit was reached; ${selected.size - index} remaining file(s) were not processed."
+                        )
+                        break
+                    }
+                    val metadata = metadataByUri[uri]
+                    val currentName = metadata?.name ?: "Selected file ${index + 1}"
+                    val expectedBytes = metadata?.sizeBytes?.takeIf { it > 0L }
+                    mutableState.update {
+                        it.copy(fileOperationProgress = FileOperationProgress(index, selected.size, currentName, 0L, expectedBytes, if (move) "Moving" else "Copying"))
+                    }
+                    val result = fileAgent.copyInto(
+                        sourceUri = uri,
+                        destinationRootUri = destinationRootUri,
+                        move = move,
+                        maxBytes = batchBytesRemaining,
+                        onProgress = { copied ->
+                            mutableState.update {
+                                it.copy(fileOperationProgress = FileOperationProgress(index, selected.size, currentName, copied, expectedBytes, if (move) "Moving" else "Copying"))
+                            }
+                        },
+                        ensureActive = { operationJob?.ensureActive() }
+                    )
+                    val bytesAttempted = when (result) {
+                        is com.seedzero.ai.commands.DeviceResult.Success -> result.bytesTransferred ?: 0L
+                        is com.seedzero.ai.commands.DeviceResult.Failure -> result.bytesAttempted
+                        else -> 0L
+                    }
+                    batchBytesRemaining = (batchBytesRemaining - bytesAttempted).coerceAtLeast(0L)
+                    results += result
+                    mutableState.update {
+                        it.copy(fileOperationProgress = FileOperationProgress(index + 1, selected.size, currentName, bytesAttempted, expectedBytes, if (move) "Moving" else "Copying"))
+                    }
+                }
+                val succeeded = results.count { it is com.seedzero.ai.commands.DeviceResult.Success }
+                val errors = results.filterNot { it is com.seedzero.ai.commands.DeviceResult.Success }.joinToString(" ") { it.message }
+                val refreshed = refreshCurrentFileResults { operationJob?.ensureActive() }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { it.copy(
+                        fileOperationBusy = false,
+                        fileOperationProgress = null,
+                        fileResults = refreshed,
+                        duplicateFileGroups = emptyList(),
+                        selectedFileUris = emptySet(),
+                        statusMessage = "${if (move) "Moved" else "Copied"} $succeeded of ${selected.size} selected file(s). $errors".trim(),
+                        statusIsError = succeeded != selected.size
+                    ) }
+                }
+            } catch (cancelled: CancellationException) {
+                val succeeded = results.count { it is com.seedzero.ai.commands.DeviceResult.Success }
+                val errors = results.filterNot { it is com.seedzero.ai.commands.DeviceResult.Success }.joinToString(" ") { it.message }
+                val refreshed = try { refreshCurrentFileResults() } catch (_: Exception) { emptyList() }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { it.copy(
+                        fileOperationBusy = false,
+                        fileOperationProgress = null,
+                        fileResults = refreshed,
+                        duplicateFileGroups = emptyList(),
+                        selectedFileUris = emptySet(),
+                        statusMessage = "Cancelled after ${if (move) "moving" else "copying"} $succeeded of ${selected.size} file(s). Completed operations remain; an in-progress file was rolled back where possible. $errors".trim(),
+                        statusIsError = succeeded > 0 || errors.isNotBlank()
+                    ) }
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                val succeeded = results.count { it is com.seedzero.ai.commands.DeviceResult.Success }
+                withContext(Dispatchers.Main) {
+                    mutableState.update { it.copy(
+                        fileOperationBusy = false,
+                        fileOperationProgress = null,
+                        statusMessage = "${if (move) "Move" else "Copy"} stopped after completing $succeeded of ${selected.size} file(s): ${error.message ?: "unknown error"}",
+                        statusIsError = true
+                    ) }
+                }
+            }
+        }
+    }
+
+    fun renameFile(uri: String, newName: String) {
+        if (state.value.fileOperationBusy) return
+        mutableState.update { it.copy(fileOperationBusy = true, fileOperationProgress = null, duplicateFileGroups = emptyList(), duplicateSearchComplete = false) }
+        launchFileOperation {
+            val operationJob = coroutineContext[Job]
+            operationJob?.ensureActive()
+            val result = fileAgent.rename(uri, newName)
+            val refreshed = try {
+                operationJob?.ensureActive()
+                refreshCurrentFileResults { operationJob?.ensureActive() }
+            } catch (cancelled: CancellationException) {
+                val completed = result is com.seedzero.ai.commands.DeviceResult.Success
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { it.copy(
+                        fileOperationBusy = false,
+                        selectedFileUris = emptySet(),
+                        statusMessage = if (completed) "${result.message} The rename completed; refreshing the search results was cancelled." else "${result.message} Refreshing the search results was cancelled.",
+                        statusIsError = !completed
+                    ) }
+                }
+                throw cancelled
+            } catch (_: Exception) { emptyList() }
+            withContext(NonCancellable + Dispatchers.Main) {
+                mutableState.update { it.copy(
+                    fileOperationBusy = false,
+                    fileResults = refreshed,
+                    selectedFileUris = emptySet(),
+                    statusMessage = result.message,
+                    statusIsError = result !is com.seedzero.ai.commands.DeviceResult.Success
+                ) }
+            }
+        }
+    }
+
+    fun createZipFromSelection(destinationRootUri: String, archiveName: String) {
+        val selected = state.value.selectedFileUris.toList()
+        if (selected.isEmpty() || state.value.fileOperationBusy) return
+        mutableState.update { it.copy(fileOperationBusy = true, fileOperationProgress = null, duplicateFileGroups = emptyList(), duplicateSearchComplete = false, statusMessage = "Creating ZIP archive…", statusIsError = false) }
+        launchFileOperation {
+            val operationJob = coroutineContext[Job]
+            try {
+                val result = fileAgent.createZip(selected, destinationRootUri, archiveName) { operationJob?.ensureActive() }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { it.copy(fileOperationBusy = false, selectedFileUris = emptySet(), statusMessage = result.message, statusIsError = result !is com.seedzero.ai.commands.DeviceResult.Success) }
+                }
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable + Dispatchers.Main) { mutableState.update { it.copy(fileOperationBusy = false, statusMessage = "ZIP creation cancelled. The partial archive was removed where possible.", statusIsError = false) } }
+                throw cancelled
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) { mutableState.update { it.copy(fileOperationBusy = false, statusMessage = error.message ?: "ZIP creation failed.", statusIsError = true) } }
+            }
+        }
+    }
+
+    fun extractSelectedZip(destinationRootUri: String) {
+        val selected = state.value.selectedFileUris.singleOrNull() ?: return
+        if (state.value.fileOperationBusy) return
+        mutableState.update { it.copy(fileOperationBusy = true, fileOperationProgress = null, duplicateFileGroups = emptyList(), duplicateSearchComplete = false, statusMessage = "Extracting ZIP safely…", statusIsError = false) }
+        launchFileOperation {
+            val operationJob = coroutineContext[Job]
+            var completedResult: com.seedzero.ai.commands.DeviceResult? = null
+            try {
+                val result = fileAgent.extractZip(selected, destinationRootUri) { operationJob?.ensureActive() }
+                completedResult = result
+                val refreshed = refreshCurrentFileResults { operationJob?.ensureActive() }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { it.copy(fileOperationBusy = false, fileResults = refreshed, selectedFileUris = emptySet(), statusMessage = result.message, statusIsError = result !is com.seedzero.ai.commands.DeviceResult.Success) }
+                }
+            } catch (cancelled: CancellationException) {
+                val refreshed = try { refreshCurrentFileResults() } catch (_: Exception) { emptyList() }
+                val message = when (val result = completedResult) {
+                    is com.seedzero.ai.commands.DeviceResult.Success -> "${result.message} Search-results refresh was cancelled; search again to update the list."
+                    is com.seedzero.ai.commands.DeviceResult.Failure -> result.message
+                    else -> "ZIP extraction cancelled. Newly created entries were removed where the document provider allowed it."
+                }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { it.copy(
+                        fileOperationBusy = false,
+                        fileResults = refreshed,
+                        selectedFileUris = emptySet(),
+                        statusMessage = message,
+                        statusIsError = completedResult is com.seedzero.ai.commands.DeviceResult.Failure
+                    ) }
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                withContext(NonCancellable + Dispatchers.Main) { mutableState.update { it.copy(fileOperationBusy = false, statusMessage = error.message ?: "ZIP extraction failed.", statusIsError = true) } }
+            }
+        }
+    }
+
+    fun readFilePreview(file: ManagedFile) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val text = fileAgent.readText(file.uri)
+                withContext(Dispatchers.Main) { mutableState.update { it.copy(filePreview = file.name to text, statusMessage = "Opened a local text file. Its contents were not sent to the model.", statusIsError = false) } }
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) { setStatus(error.message ?: "Could not read this file.", true) }
+            }
+        }
+    }
+
+    fun closeFilePreview() { mutableState.update { it.copy(filePreview = null) } }
+
+    fun refreshAuthorizedFolders() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val folders = try { fileAgent.authorizedFolders() } catch (_: Exception) { emptyList() }
+            withContext(Dispatchers.Main) { mutableState.update { it.copy(authorizedFolders = folders) } }
+        }
+    }
+
     fun refreshModel() { mutableState.update { it.copy(modelInfo = modelManager.info()) } }
     private fun refreshChat() {
         val id = state.value.selectedConversationId
@@ -1088,7 +1809,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun refreshConversations() { mutableState.update { it.copy(conversations = store.listConversations()) } }
     private fun refreshMemories() { mutableState.update { it.copy(memories = store.memories()) } }
     private fun refreshDocuments() { mutableState.update { it.copy(documents = store.documents()) } }
-    private fun refreshRoutines() { mutableState.update { it.copy(routines = store.routines()) } }
+    private fun refreshRoutines() { mutableState.update { it.copy(routines = store.routines().map { routine -> routine.copy(trusted = executionPolicy.isRoutineAuthorized(routine.name, routine.commands)) }) } }
     private fun refreshHistory() { mutableState.update { it.copy(conversations = store.listConversations(), actionHistory = store.actionHistory()) } }
     private fun refreshAll() {
         val conversationId = store.ensureConversation()
@@ -1099,7 +1820,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             modelInfo = modelManager.info(),
             memories = store.memories(),
             documents = store.documents(),
-            routines = store.routines(),
+            routines = store.routines().map { routine -> routine.copy(trusted = executionPolicy.isRoutineAuthorized(routine.name, routine.commands)) },
+            authorizedFolders = fileAgent.authorizedFolders(),
             actionHistory = store.actionHistory(),
             deviceSnapshot = device.snapshot()
         ) }

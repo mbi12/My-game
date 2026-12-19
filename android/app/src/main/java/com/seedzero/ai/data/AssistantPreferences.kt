@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
     val fastResponseMode: Boolean = true,
     val useSavedContext: Boolean = true,
     val speechEnabled: Boolean = false,
+    val speechBackend: String = "auto",
     val ownerName: String = ""
 ) {
     fun generationConfig(): GenerationConfig = GenerationConfig(
@@ -91,6 +92,7 @@ class AssistantPreferences(context: Context) {
             temperature = updated.temperature.coerceIn(0.05f, 2.0f),
             modelInactivityTimeoutSeconds = updated.modelInactivityTimeoutSeconds.coerceIn(0, 3_600),
             conversationTurns = updated.conversationTurns.coerceIn(0, 8),
+            speechBackend = updated.speechBackend.takeIf { it in SPEECH_BACKENDS } ?: "auto",
             ownerName = updated.ownerName.trim().take(80)
         )
         preferences.edit()
@@ -106,6 +108,7 @@ class AssistantPreferences(context: Context) {
             .putBoolean("fast_response_mode", next.fastResponseMode)
             .putBoolean("use_saved_context", next.useSavedContext)
             .putBoolean("speech_enabled", next.speechEnabled)
+            .putString("speech_backend", next.speechBackend)
             .putString("owner_name", next.ownerName)
             .apply()
         mutableSettings.value = next
@@ -131,6 +134,7 @@ class AssistantPreferences(context: Context) {
             fastResponseMode = preferences.getBoolean("fast_response_mode", true),
             useSavedContext = preferences.getBoolean("use_saved_context", true),
             speechEnabled = preferences.getBoolean("speech_enabled", false),
+            speechBackend = preferences.getString("speech_backend", "auto")?.takeIf { it in SPEECH_BACKENDS } ?: "auto",
             ownerName = preferences.getString("owner_name", "").orEmpty().take(80)
         )
     }
@@ -143,5 +147,6 @@ class AssistantPreferences(context: Context) {
 
     companion object {
         val PROFILES = setOf("ultra_fast", "balanced", "high_quality", "custom")
+        val SPEECH_BACKENDS = setOf("auto", "vosk", "android")
     }
 }

@@ -79,11 +79,12 @@ class MessageRouter(
 
         if (TextNormalizer.isEmergencyStop(input)) return MessageRoute.EmergencyStop
 
-        actions.prepareDeviceCommand(command)?.let { return MessageRoute.DeviceAction(it) }
-        if (actions.needsClarification(command)) {
+        actions.prepareDeviceCommand(input)?.let { return MessageRoute.DeviceAction(it) }
+        if (actions.needsClarification(input)) {
             return MessageRoute.LocalReply("Do you want the flashlight turned on or off? I haven't changed it.")
         }
-        actions.prepareRoutine(command)?.let { return MessageRoute.DeviceAction(it) }
+        actions.prepareRoutine(input)?.let { return MessageRoute.DeviceAction(it) }
+        MathEngine.answer(input)?.let { return MessageRoute.LocalReply(it) }
 
         AssistantIdentity.answer(normalized, context.settings.ownerName, context.modelMetadataName)?.let {
             return MessageRoute.LocalReply(it)

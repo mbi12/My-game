@@ -48,7 +48,8 @@ data class StoredRoutine(
     val name: String,
     val commands: List<String>,
     val enabled: Boolean,
-    val createdAt: Long
+    val createdAt: Long,
+    val trusted: Boolean = false
 )
 
 data class ActionRecord(

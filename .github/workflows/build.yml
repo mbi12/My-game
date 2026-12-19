@@ -18,8 +18,8 @@ concurrency:
 
 jobs:
   build:
-    name: Test and build NOVA 4.1.0 (ARM64)
-    runs-on: ubuntu-latest
+    name: Test and build NOVA 4.2.0 (ARM64)
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - name: Check out source
@@ -42,6 +42,9 @@ jobs:
             "build-tools;36.0.0" \
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x android/gradlew
 
       - name: Prepare pinned llama.cpp source
         run: bash scripts/prepare-android-ai-engine.sh
@@ -70,6 +73,7 @@ jobs:
             KEYSTORE="$GITHUB_WORKSPACE/android/app/nova-release.p12"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
             echo "ANDROID_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+            echo "NOVA_RELEASE_SIGNED=true" >> "$GITHUB_ENV"
             echo "Release signing enabled with the configured stable key."
           else
             echo "No release key configured. Building a debug-signed installable APK and an unsigned release APK."
@@ -77,6 +81,10 @@ jobs:
 
       - name: Run JVM tests, compile Android tests, and build APKs
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           BUILD_LOG="$RUNNER_TEMP/nova-gradle-build.log"
@@ -184,53 +192,68 @@ jobs:
             echo "Application ID: $APP_ID"
             echo "Version: $VERSION_NAME ($VERSION_CODE)"
             test "$APP_ID" = "com.seedzero.ai"
-            test "$VERSION_NAME" = "4.1.0"
-            test "$VERSION_CODE" = "401"
+            test "$VERSION_NAME" = "4.2.0"
+            test "$VERSION_CODE" = "402"
             unzip -Z1 "$APK" > "$RUNNER_TEMP/nova-apk-entries.txt"
-            grep -Fxq 'lib/arm64-v8a/libseedzero.so' "$RUNNER_TEMP/nova-apk-entries.txt"
+            for LIB in libseedzero.so libvosk.so libjnidispatch.so; do
+              grep -Fxq "lib/arm64-v8a/$LIB" "$RUNNER_TEMP/nova-apk-entries.txt" || { echo "Missing ARM64 native library: $LIB" >&2; exit 1; }
+            done
             PERMISSIONS=$("$APKANALYZER" manifest permissions "$APK")
             if [[ "$PERMISSIONS" == *android.permission.INTERNET* ]]; then
               echo "Unexpected INTERNET permission found in $APK." >&2
               exit 1
             fi
           done
-          echo "Verified debug and release APKs: com.seedzero.ai 4.1.0 (401), ARM64 native engine present, and no INTERNET permission."
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$APKSIGNER" verify --verbose --print-certs "$DEBUG_APK"
+          if [ "${NOVA_RELEASE_SIGNED:-false}" = true ]; then
+            [[ "$RELEASE_APK" != *-unsigned.apk ]] || { echo "Signing secrets were supplied but release APK is unsigned." >&2; exit 1; }
+            "$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK"
+          else
+            [[ "$RELEASE_APK" == *-unsigned.apk ]] || { echo "Unexpected release signing state." >&2; exit 1; }
+          fi
+          echo "Verified debug and release APKs: com.seedzero.ai 4.2.0 (402), ARM64 native engine present, and no INTERNET permission."
 
-      - name: Prepare phone-installable artifacts and checksums
+      - name: Prepare installable APK artifacts
         run: |
           set -euo pipefail
-          OUT="dist/nova-android"
-          mkdir -p "$OUT"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "$OUT/nova-debug.apk"
-          RELEASE_APK=$(find android/app/build/outputs/apk/release -maxdepth 1 -type f -name 'app-release*.apk' -print -quit)
-          if [[ "$RELEASE_APK" == *-unsigned.apk ]]; then
-            cp "$RELEASE_APK" "$OUT/nova-release-unsigned.apk"
-            RELEASE_KIND="unsigned release build (not directly installable)"
-          else
-            cp "$RELEASE_APK" "$OUT/nova-release.apk"
-            RELEASE_KIND="release-signed APK"
+          mkdir -p dist/debug dist/release
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/debug/nova-debug.apk
+          (cd dist/debug && sha256sum nova-debug.apk > SHA256SUMS.txt)
+          if [ "${NOVA_RELEASE_SIGNED:-false}" = true ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk dist/release/nova-release.apk
+            (cd dist/release && sha256sum nova-release.apk > SHA256SUMS.txt)
           fi
-          sha256sum "$OUT"/*.apk > "$OUT/SHA256SUMS.txt"
-          cat > "$OUT/BUILD-INFO.txt" <<EOF
-          NOVA / SEED ZERO Android build
-          Application ID: com.seedzero.ai
-          Version: 4.1.0 (versionCode 401)
-          Minimum Android: 9 / API 28
-          Native ABI: arm64-v8a
-          Local inference: pinned llama.cpp; no model is bundled
-          Release artifact: $RELEASE_KIND
-          Debug APK: signed with this workflow run's Android debug key
-          EOF
-          cat "$OUT/BUILD-INFO.txt"
-          cat "$OUT/SHA256SUMS.txt"
 
-      - name: Create source-only ZIP
-        run: bash scripts/create-nova-source-archive.sh dist/nova-android/nova-source.zip
-
-      - name: Upload NOVA APK artifacts
+      - name: Upload debug APK
         uses: actions/upload-artifact@v7
         with:
-          name: nova-android-${{ github.run_number }}
-          path: dist/nova-android/
+          name: NOVA-V4.2-Debug-APK
+          path: dist/debug/
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload signed release APK
+        if: env.NOVA_RELEASE_SIGNED == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NOVA-V4.2-Release-APK
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload test reports and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NOVA-V4.2-Test-Reports
+          path: |
+            android/app/build/reports/tests/
+            android/app/build/test-results/
+            ${{ runner.temp }}/nova-gradle-build.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -f android/app/nova-release.p12

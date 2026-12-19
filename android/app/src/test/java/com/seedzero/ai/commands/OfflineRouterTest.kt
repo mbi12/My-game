@@ -44,4 +44,33 @@ class OfflineRouterTest {
         assertTrue(OfflineConversationEngine.answer("Hello").orEmpty().contains("help"))
         assertTrue(OfflineConversationEngine.answer("Hello", "Hello! What can I help with?").orEmpty().contains("again"))
     }
+
+    @Test
+    fun nativeMathHandlesTyposPercentagesDecimalsAndClarificationWithoutInference() {
+        assertEquals("4", MathEngine.answer("Wats 2 plus 2"))
+        assertEquals("50", MathEngine.answer("Wat is 10 times 5"))
+        assertEquals("100", MathEngine.answer("20 percent of 500"))
+        assertEquals("2", MathEngine.answer("(2.5 + 1.5) / 2"))
+        assertTrue(MathEngine.answer("Wats 2 plus w").orEmpty().contains("variable"))
+        assertEquals("Division by zero is undefined.", MathEngine.answer("10 divided by 0"))
+        assertNull(MathEngine.answer("What if 2 plus 2?"))
+        assertEquals("3.106855961 miles", MathEngine.answer("Convert 5 km to miles"))
+    }
+
+    @Test
+    fun mathParserRejectsOversizedAndDeepExpressionsBeforeRecursiveParsing() {
+        assertTrue(MathEngine.answer("1+".repeat(65) + "1").orEmpty().contains("too many parts"))
+        val deeplyNested = "(".repeat(70) + "1" + ")".repeat(70)
+        assertTrue(MathEngine.answer(deeplyNested).orEmpty().contains("nested parentheses"))
+        val oversized = "1+".repeat(300) + "1"
+        assertTrue(MathEngine.answer(oversized).orEmpty().contains("too long"))
+        assertTrue(MathEngine.answer("what is " + " ".repeat(9_000) + "1+1").orEmpty().contains("too long"))
+    }
+
+    @Test
+    fun quotedCommandTextDoesNotConfirmOrExecute() {
+        assertFalse(TextNormalizer.isAffirmative("\\"yes\\""))
+        assertFalse(TextNormalizer.isEmergencyStop("'stop generation'"))
+        assertTrue(TextNormalizer.isHypotheticalOrNegative("Please say \\\"open camera\\\""))
+    }
 }

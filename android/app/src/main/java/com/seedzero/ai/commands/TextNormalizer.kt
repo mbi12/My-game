@@ -20,7 +20,9 @@ object TextNormalizer {
             text = text.replace(Regex("(?<![\\p{L}\\p{N}])${Regex.escape(from)}(?![\\p{L}\\p{N}])"), to)
         }
         val corrections = linkedMapOf(
-            "wat" to "what", "u" to "you", "ur" to "your", "pls" to "please",
+            "wats" to "what is", "whats" to "what is", "wat" to "what",
+            "dont" to "do not", "cant" to "can not", "wont" to "will not",
+            "pls" to "please", "plz" to "please", "u" to "you", "ur" to "your",
             "nd" to "and", "wanna" to "want to"
         )
         corrections.forEach { (from, to) ->
@@ -65,23 +67,28 @@ object TextNormalizer {
         return text
     }
 
-    fun isAffirmative(input: String): Boolean = normalize(input) in setOf(
+    fun isAffirmative(input: String): Boolean = !hasQuotedSpan(input) && normalize(input) in setOf(
         "yes", "yeah", "yep", "yup", "sure", "okay", "ok", "go ahead", "do it",
         "confirm", "confirm it", "yes please", "okay please"
     )
 
-    fun isNegative(input: String): Boolean = normalize(input) in setOf(
+    fun isNegative(input: String): Boolean = !hasQuotedSpan(input) && normalize(input) in setOf(
         "no", "nope", "nah", "cancel", "cancel it", "stop", "stop that", "do not", "no thanks"
     )
 
-    fun isEmergencyStop(input: String): Boolean = normalize(input) in setOf(
+    fun isEmergencyStop(input: String): Boolean = !hasQuotedSpan(input) && normalize(input) in setOf(
         "stop", "stop generation", "stop response", "cancel", "cancel generation",
         "cancel response", "abort", "emergency stop", "stop now", "that is enough"
     )
 
+    private fun hasQuotedSpan(input: String): Boolean =
+        Regex("""["'“‘][^"'“”‘’]{1,500}["'”’]""", RegexOption.DOT_MATCHES_ALL).containsMatchIn(input)
+
     fun isHypotheticalOrNegative(input: String): Boolean {
-        val text = normalize(input)
-        return Regex("\\b(?:no|not|never|without|avoid|if|suppose|hypothetically|maybe|perhaps|what happens if|what if|can i|could i|should i|would it|is it safe|is it possible)\\b")
+        if (hasQuotedSpan(input)) return true
+        // URL path/query text is user-supplied navigation data, not command negation.
+        val text = normalize(input.replace(Regex("(?i)https?://\\S+"), " url "))
+        return Regex("\\b(?:no|not|never|without|avoid|if|suppose|hypothetically|imagine|maybe|perhaps|what happens if|what if|can i|could i|should i|would it|is it safe|is it possible)\\b")
             .containsMatchIn(text)
     }
 }
