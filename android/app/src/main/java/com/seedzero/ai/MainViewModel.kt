@@ -31,6 +31,7 @@ import com.seedzero.ai.commands.MessageRouteContext
 import com.seedzero.ai.commands.MessageRouter
 import com.seedzero.ai.commands.MemoryCommand
 import com.seedzero.ai.commands.TextNormalizer
+import com.seedzero.ai.core.memory.MemoryCore
 import com.seedzero.ai.data.ActionRecord
 import com.seedzero.ai.data.AppSettings
 import com.seedzero.ai.data.AssistantPreferences
@@ -153,6 +154,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val actionRouter = ActionRouter(device, store)
     private val messageRouter = MessageRouter(actionRouter, store)
     private val promptBuilder = PromptBuilder(store)
+    private val memoryCore = MemoryCore(store)
     private val mutableState = MutableStateFlow(MainUiState(settings = preferences.settings.value, executionMode = executionPolicy.mode()))
     val state: StateFlow<MainUiState> = mutableState.asStateFlow()
     @Volatile private var generationJob: Job? = null
@@ -249,6 +251,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * NOVA 5.0 Module 01: deterministic recall is an ordinary chat answer, so it never pre-empts
+     * emergency stop, a pending device/memory confirmation, or an in-flight action control flow.
+     */
+    private fun recallAllowed(current: MainUiState): Boolean =
+        current.actionPlan == null &&
+            current.memoryConfirmation == null &&
+            !current.forgetAllConfirmation &&
+            current.confirmDeleteMemory == null
+
     fun submitMessage(rawText: String) {
         val text = rawText.trim().take(8_000)
         if (text.isBlank()) return
@@ -285,6 +297,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         messageProcessingJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val currentUserMessageId = store.addMessage(conversationId, "user", text)
+
+                // NOVA 5.0 Module 01: deterministic conversation recall runs ahead of command
+                // routing, knowledge fallbacks and neural inference. Recalled text is answered
+                // directly and is never fed back into the router or executed as a command.
+                val recallStarted = System.nanoTime()
+                val recallResult = if (recallAllowed(initial)) {
+                    memoryCore.process(
+                        conversationId = conversationId,
+                        currentMessageId = currentUserMessageId,
+                        userText = text
+                    )
+                } else null
+                if (recallResult != null) {
+                    val recallMs = elapsedMs(recallStarted)
+                    // Persist and display only if the originating conversation still exists, so a
+                    // concurrent deletion can never surface this answer in another chat.
+                    val persisted = try {
+                        if (store.listConversations().any { it.id == conversationId }) {
+                            store.addMessage(conversationId, "assistant", recallResult.answer)
+                            true
+                        } else false
+                    } catch (_: Exception) { false }
+                    val messages = if (persisted) {
+                        try { store.messages(conversationId) } catch (_: Exception) { initial.messages }
+                    } else initial.messages
+                    val conversations = try { store.listConversations() } catch (_: Exception) { initial.conversations }
+                    withContext(Dispatchers.Main) {
+                        mutableState.update { current -> current.copy(
+                            processingMessage = false,
+                            messages = if (persisted) messages else current.messages,
+                            conversations = conversations,
+                            selectedConversationId = if (persisted) conversationId else current.selectedConversationId,
+                            performanceSummary = if (persisted) {
+                                "Memory recall · ${recallMs}ms · ${recallResult.method} · model not invoked."
+                            } else {
+                                "Memory recall discarded because the conversation changed."
+                            },
+                            statusMessage = if (persisted) "" else "The conversation changed before this answer could be saved, so it was not shown.",
+                            statusIsError = false
+                        ) }
+                    }
+                    scheduleModelIdleUnload()
+                    return@launch
+                }
+
                 val snapshot = device.snapshot()
                 val lastAssistant = initial.messages.lastOrNull { it.role == "assistant" }?.content
                 val route = messageRouter.route(
