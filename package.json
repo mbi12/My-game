@@ -1,17 +1,14 @@
 {
-  "name": "seed-zero-android",
-  "version": "1.0.0",
+  "name": "nova-android",
+  "version": "4.0.0",
   "private": true,
-  "description": "Android application wrapper for the Seed Zero local learning app",
+  "description": "Native Kotlin/Compose NOVA Android assistant with on-device llama.cpp inference",
   "scripts": {
     "test": "node scripts/test-offline-notes.mjs",
     "copy:web": "node scripts/copy-web-assets.mjs",
     "android:native:prepare": "bash scripts/prepare-android-ai-engine.sh",
-    "android:add": "npm run copy:web && cap add android",
-    "android:sync": "npm run copy:web && npm run android:native:prepare && cap sync android",
-    "android:open": "cap open android",
-    "android:debug": "npm run android:sync && cd android && ./gradlew assembleDebug",
-    "android:release": "npm run android:sync && cd android && ./gradlew assembleRelease",
+    "android:debug": "npm run android:native:prepare && cd android && ./gradlew assembleDebug",
+    "android:release": "npm run android:native:prepare && cd android && ./gradlew assembleRelease",
     "android:signing:generate": "bash scripts/create-android-signing-key.sh",
     "android:signing:publish": "bash scripts/publish-android-signing-secrets.sh"
   },

@@ -9,6 +9,7 @@ import java.io.FileOutputStream
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 
  data class ModelInfo(
     val name: String = "",
@@ -30,6 +31,7 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
     private val stagingFile = File(directory, "nova-model.importing")
     private val previousFile = File(directory, "nova-model.previous")
     private val prefs = appContext.getSharedPreferences("nova_model", Context.MODE_PRIVATE)
+    private val operationMutex = Mutex()
 
     init {
         // Recover the original model if the process died between its rename and the staged-file rename.
@@ -55,99 +57,127 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
 
     suspend fun import(uri: Uri, onProgress: (ModelImportProgress) -> Unit): ModelInfo {
         val currentJob = coroutineContext[Job]
-        require(LlamaEngine.available) { "This APK does not contain the native inference engine." }
-        if (previousFile.exists()) {
-            throw IllegalStateException("Load or restore the last imported model before replacing it again.")
-        }
-        engine.unload()
-        val displayName = displayName(uri)
-        val expectedSize = contentSize(uri)
-        require(expectedSize <= MAX_MODEL_BYTES) { "Models larger than 4 GB are not supported." }
-        if (expectedSize > 0 && directory.usableSpace < expectedSize + MIN_FREE_BYTES) {
-            throw IllegalStateException("There is not enough free storage to copy this model safely.")
-        }
-        if (stagingFile.exists()) stagingFile.delete()
-
-        var copied = 0L
-        var lastReport = 0L
+        operationMutex.lock()
         try {
-            val input = appContext.contentResolver.openInputStream(uri)
-                ?: throw IllegalStateException("Android could not open the selected model file.")
-            input.use { source ->
-                FileOutputStream(stagingFile, false).use { output ->
-                    val header = ByteArray(8)
-                    var headerRead = 0
-                    while (headerRead < header.size) {
-                        currentJob?.ensureActive()
-                        val count = source.read(header, headerRead, header.size - headerRead)
-                        if (count < 0) break
-                        if (count == 0) continue
-                        headerRead += count
-                    }
-                    validateHeader(header, headerRead)
-                    output.write(header)
-                    copied = header.size.toLong()
-                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE * 16)
-                    while (true) {
-                        currentJob?.ensureActive()
-                        val count = source.read(buffer)
-                        if (count < 0) break
-                        if (count == 0) continue
-                        copied += count
-                        require(copied <= MAX_MODEL_BYTES) { "Models larger than 4 GB are not supported." }
-                        if (directory.usableSpace < count + MIN_FREE_BYTES) {
-                            throw IllegalStateException("Storage is nearly full. The previous model was kept unchanged.")
-                        }
-                        output.write(buffer, 0, count)
-                        if (copied - lastReport >= 16L * 1024L * 1024L) {
-                            lastReport = copied
-                            onProgress(ModelImportProgress(copied, expectedSize))
-                        }
-                    }
-                    output.fd.sync()
-                }
+            require(LlamaEngine.available) { "This APK does not contain the native inference engine." }
+            if (previousFile.exists()) {
+                throw IllegalStateException("Load or restore the last imported model before replacing it again.")
             }
-            require(copied > headerSize) { "The selected file is not a complete GGUF model." }
-            validateFile(stagingFile)
+            engine.unload()
+            val displayName = displayName(uri)
+            val expectedSize = contentSize(uri)
+            require(expectedSize <= MAX_MODEL_BYTES) { "Models larger than 4 GB are not supported." }
+            if (expectedSize > 0 && directory.usableSpace < expectedSize + MIN_FREE_BYTES) {
+                throw IllegalStateException("There is not enough free storage to copy this model safely.")
+            }
+            if (stagingFile.exists()) stagingFile.delete()
 
-            if (modelFile.exists()) {
-                prefs.edit().putString("previous_name", prefs.getString("name", modelFile.name)).apply()
-                if (!modelFile.renameTo(previousFile)) {
-                    throw IllegalStateException("Could not safely preserve the previous model. Nothing was replaced.")
+            var copied = 0L
+            var lastReport = 0L
+            var previousMoved = false
+            var newModelInstalled = false
+            var committed = false
+            val previousName = if (modelFile.isFile) prefs.getString("name", modelFile.name) else null
+            try {
+                val input = appContext.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Android could not open the selected model file.")
+                input.use { source ->
+                    FileOutputStream(stagingFile, false).use { output ->
+                        val header = ByteArray(8)
+                        var headerRead = 0
+                        while (headerRead < header.size) {
+                            currentJob?.ensureActive()
+                            val count = source.read(header, headerRead, header.size - headerRead)
+                            if (count < 0) break
+                            if (count == 0) continue
+                            headerRead += count
+                        }
+                        validateHeader(header, headerRead)
+                        output.write(header)
+                        copied = header.size.toLong()
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE * 16)
+                        while (true) {
+                            currentJob?.ensureActive()
+                            val count = source.read(buffer)
+                            if (count < 0) break
+                            if (count == 0) continue
+                            copied += count
+                            require(copied <= MAX_MODEL_BYTES) { "Models larger than 4 GB are not supported." }
+                            if (directory.usableSpace < count + MIN_FREE_BYTES) {
+                                throw IllegalStateException("Storage is nearly full. The previous model was kept unchanged.")
+                            }
+                            output.write(buffer, 0, count)
+                            if (copied - lastReport >= 16L * 1024L * 1024L) {
+                                lastReport = copied
+                                onProgress(ModelImportProgress(copied, expectedSize))
+                            }
+                        }
+                        output.fd.sync()
+                    }
                 }
+                currentJob?.ensureActive()
+                require(copied > headerSize) { "The selected file is not a complete GGUF model." }
+                validateFile(stagingFile)
+                currentJob?.ensureActive()
+
+                if (modelFile.exists()) {
+                    prefs.edit().putString("previous_name", previousName).apply()
+                    if (!modelFile.renameTo(previousFile)) {
+                        throw IllegalStateException("Could not safely preserve the previous model. Nothing was replaced.")
+                    }
+                    previousMoved = true
+                }
+                currentJob?.ensureActive()
+                if (!stagingFile.renameTo(modelFile)) {
+                    throw IllegalStateException("Could not finish installing the copied model.")
+                }
+                newModelInstalled = true
+                prefs.edit().putString("name", displayName).putBoolean("pending_validation", true).apply()
+                committed = true
+                return info()
+            } catch (error: Exception) {
+                stagingFile.delete()
+                if (!committed) {
+                    if (newModelInstalled) modelFile.delete()
+                    if (previousMoved && previousFile.exists() && !modelFile.exists() && previousFile.renameTo(modelFile)) {
+                        prefs.edit().putString("name", previousName ?: modelFile.name)
+                            .remove("previous_name").putBoolean("pending_validation", false).apply()
+                    } else if (!previousMoved && newModelInstalled) {
+                        prefs.edit().remove("name").remove("previous_name").putBoolean("pending_validation", false).apply()
+                    }
+                }
+                throw error
             }
-            if (!stagingFile.renameTo(modelFile)) {
-                if (previousFile.exists()) previousFile.renameTo(modelFile)
-                throw IllegalStateException("Could not finish installing the copied model. The previous model was restored.")
-            }
-            prefs.edit().putString("name", displayName).putBoolean("pending_validation", true).apply()
-            return info()
-        } catch (error: Exception) {
-            stagingFile.delete()
-            throw error
+        } finally {
+            operationMutex.unlock()
         }
     }
 
     suspend fun load(): ModelLoadResult {
-        if (!hasModel()) return ModelLoadResult(false, 0, "Import a GGUF model first.")
-        if (engine.isLoaded) return ModelLoadResult(true, 0, null)
+        operationMutex.lock()
+        try {
+            if (!hasModel()) return ModelLoadResult(false, 0, "Import a GGUF model first.")
+            if (engine.isLoaded) return ModelLoadResult(true, 0, null)
 
-        val activityManager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val memory = ActivityManager.MemoryInfo()
-        activityManager.getMemoryInfo(memory)
-        val estimatedBytes = modelFile.length() * 5L / 4L + MIN_RUNTIME_RAM_BYTES
-        if (memory.lowMemory || memory.availMem < estimatedBytes) {
-            val detail = "Android reports ${formatBytes(memory.availMem)} available RAM; a conservative estimate for this model and runtime is ${formatBytes(estimatedBytes)}. Close other apps, use a smaller model, or choose Battery saver and retry."
-            return restorePreviousOrReturn(ModelLoadResult(false, 0, detail))
-        }
+            val activityManager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val memory = ActivityManager.MemoryInfo()
+            activityManager.getMemoryInfo(memory)
+            val estimatedBytes = modelFile.length() * 5L / 4L + MIN_RUNTIME_RAM_BYTES
+            if (memory.lowMemory || memory.availMem < estimatedBytes) {
+                val detail = "Android reports ${formatBytes(memory.availMem)} available RAM; a conservative estimate for this model and runtime is ${formatBytes(estimatedBytes)}. Close other apps, use a smaller model, or choose Battery saver and retry."
+                return restorePreviousOrReturn(ModelLoadResult(false, 0, detail))
+            }
 
-        val result = engine.load(modelFile.absolutePath)
-        if (result.loaded) {
-            if (previousFile.exists()) previousFile.delete()
-            prefs.edit().remove("previous_name").putBoolean("pending_validation", false).apply()
-            return result
+            val result = engine.load(modelFile.absolutePath)
+            if (result.loaded) {
+                if (previousFile.exists()) previousFile.delete()
+                prefs.edit().remove("previous_name").putBoolean("pending_validation", false).apply()
+                return result
+            }
+            return restorePreviousOrReturn(result)
+        } finally {
+            operationMutex.unlock()
         }
-        return restorePreviousOrReturn(result)
     }
 
     private suspend fun restorePreviousOrReturn(original: ModelLoadResult): ModelLoadResult {
@@ -164,17 +194,27 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
     }
 
     suspend fun unload(): String {
-        engine.unload()
-        return if (hasModel()) "Model unloaded from RAM. The private model file is still stored." else "No model is loaded."
+        operationMutex.lock()
+        try {
+            engine.unload()
+            return if (hasModel()) "Model unloaded from RAM. The private model file is still stored." else "No model is loaded."
+        } finally {
+            operationMutex.unlock()
+        }
     }
 
     suspend fun delete(): String {
-        engine.unload()
-        val deleted = (!modelFile.exists() || modelFile.delete()) && (!previousFile.exists() || previousFile.delete())
-        if (!deleted) throw IllegalStateException("Android could not remove the model file.")
-        stagingFile.delete()
-        prefs.edit().clear().apply()
-        return "Stored model removed. Conversations and memories were kept."
+        operationMutex.lock()
+        try {
+            engine.unload()
+            val deleted = (!modelFile.exists() || modelFile.delete()) && (!previousFile.exists() || previousFile.delete())
+            if (!deleted) throw IllegalStateException("Android could not remove the model file.")
+            stagingFile.delete()
+            prefs.edit().clear().apply()
+            return "Stored model removed. Conversations and memories were kept."
+        } finally {
+            operationMutex.unlock()
+        }
     }
 
     fun formatProgress(progress: ModelImportProgress): String {

@@ -20,6 +20,7 @@ git -C "$ROOT" archive --format=zip --prefix=nova-source/ HEAD \
   android/app/src/main/java/com/seedzero/ai \
   android/app/src/main/res \
   android/app/src/test \
+  android/app/src/androidTest \
   android/build.gradle \
   android/gradle.properties \
   android/gradle/wrapper \

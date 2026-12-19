@@ -7,7 +7,7 @@ The native Android source is in `android/`. The GitHub Actions workflow builds t
 1. Open the `mbi12/My-game` repository in a browser on the phone. Sign in to GitHub normally; never put a password, key or recovery code in a chat, source file or issue.
 2. Confirm the current source branch is `arena/2cb8ef5e-my-game` (or choose the branch containing NOVA's source changes).
 3. Open **Actions**. Select **Build NOVA Android**. Tap **Run workflow**, select that branch and tap the green **Run workflow** button.
-4. Open the new run. Wait for the whole **Test and build NOVA 4.0.0 (ARM64)** job to finish. A green run means the JVM tests passed and Gradle compiled the debug and release variants. It is not a physical-phone inference test.
+4. Open the new run. Wait for the whole **Test and build NOVA 4.0.0 (ARM64)** job to finish. A green run means the JVM tests passed, the Android instrumented-test source compiled, and Gradle compiled the debug and release variants. The instrumented test is not executed in CI, and a green run is not a physical-phone inference test.
 5. Under the successful run's **Artifacts**, download `nova-android-<run number>`. GitHub returns a ZIP. Use the phone's Files/Downloads app to extract it.
 
 The artifact should contain:
@@ -18,7 +18,7 @@ The artifact should contain:
 - `nova-source.zip` — the NOVA Android source, Gradle wrapper, tests, README/build instructions, and pinned llama.cpp preparation script. It excludes GGUF files, downloaded llama.cpp source, signing material and build output.
 - `BUILD-INFO.txt` and `SHA256SUMS.txt`.
 
-The build verifies the APK application ID, version, ARM64 native library, and absence of the Internet permission before uploading. If the job fails, open the failed job and expand **Run JVM tests and build debug/release APKs**; the tail and compiler diagnostics are printed there. Fix the source on the same branch, then run the workflow again.
+The build verifies the APK application ID, version, ARM64 native library, and absence of the Internet permission before uploading. If the job fails, open the failed job and expand **Run JVM tests, compile Android tests, and build APKs**; the tail and compiler diagnostics are printed there. Fix the source on the same branch, then run the workflow again.
 
 ## 2. Install NOVA on Huawei P40 / Android
 
@@ -37,9 +37,9 @@ Use a model that you are authorized to use. Try these in order:
 1. With airplane mode enabled, ask a short question. A response should come from the local model; without an imported/loaded compatible model NOVA explicitly reports that it cannot generate one.
 2. Open **Device** and compare battery, available RAM, free storage and thermal readings with Android's own status pages. They are current framework readings and can be unavailable on some devices.
 3. Send `Turn on flashlight`. Inspect the preview, tap **Confirm and run**, then allow the camera permission if Android asks. NOVA requests camera permission only for torch control.
-4. Try `Set media volume to 40%`, `Open calculator`, `Set an alarm for 7:30 AM`, or `Set a timer for 5 minutes`. Each request first shows a review step; alarm/timer creation is handed to Android Clock for your confirmation.
+4. Try `Set media volume to 40%`, `Open calculator`, `Set an alarm for 7:30 AM`, or `Set a timer for 5 minutes`. Each request first shows a review step; alarm/timer creation is handed to Android Clock for your confirmation. Brightness and Do Not Disturb may open Android special-access settings; when you return, NOVA asks you to review and confirm again before applying the change.
 5. Try `Remember that ...` and confirm the local-memory dialog. Check **Memory**. Import a small `.txt` file under **Documents**, enable **Use saved memories and documents**, then ask a question using text from it.
-6. Tap **Stop** while a longer answer is streaming, then background NOVA. Confirm generation stops. Check **Settings** for Battery/Balanced/Performance limits and **Models → Unload from RAM**.
+6. Tap **Stop** while a longer answer is streaming, then background NOVA. Confirm generation stops. Android may request the model be unloaded when the app is hidden or under memory pressure. Check **Settings** for Battery/Balanced/Performance limits and **Models → Unload from RAM**.
 7. Test voice only if Settings enables it and Android reports an installed on-device recognizer/local speech voice. NOVA deliberately does not fall back to network speech. Older Android releases may not provide on-device recognition.
 
 No Huawei P40 run, inference speed, thermal result, memory result, permission behavior or alarm result is claimed here until physically tested. Android/EMUI may show manufacturer-specific confirmations.

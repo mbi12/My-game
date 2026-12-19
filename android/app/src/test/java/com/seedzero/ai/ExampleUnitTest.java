@@ -1,4 +1,4 @@
-package com.getcapacitor.myapp;
+package com.seedzero.ai;
 
 import static org.junit.Assert.*;
 

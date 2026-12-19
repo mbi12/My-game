@@ -39,8 +39,8 @@ PDF/image OCR, automatic/self-training of model weights, accessibility-service o
 ## Privacy and action safety
 
 - The APK manifest contains no `android.permission.INTERNET`; app databases and imported model/document files stay in private local storage. Android app backup is disabled. No ads, analytics, accounts, or telemetry are included.
-- Camera permission is requested only when the user confirms a flashlight action; microphone permission is requested only for voice input. Brightness and Do Not Disturb remain subject to Android's separate settings/access screens.
+- Camera permission is requested only when the user confirms a flashlight action; microphone permission is requested only for voice input. Brightness and Do Not Disturb remain subject to Android's separate settings/access screens; after returning from special-access settings, NOVA asks you to confirm the action again.
 - Wi-Fi/Bluetooth and alarms/timers are handed to Android system UI rather than bypassing platform protections. Actions are parsed by a narrow deterministic command parser, previewed, and not run until the user confirms. Routines show their saved steps before execution.
-- Cancel model/document imports without replacing existing data; stop generation in chat. NOVA runs no inference while idle; a loaded model remains resident in RAM until you unload it or Android reports critical memory pressure. Generation is stopped when the app backgrounds.
+- Cancel model/document imports without replacing existing data; stop generation in chat. NOVA runs no inference while idle. Generation stops when the app backgrounds; Android may request a model unload when the app is hidden or memory is low, and closing the activity requests an asynchronous unload.
 
 See [docs/NOVA-BUILD.md](docs/NOVA-BUILD.md) for build/install/update details and [docs/v3-android-build-review.md](docs/v3-android-build-review.md) for historical predecessor-app notes. Those historical build results are not results for NOVA.

@@ -160,17 +160,43 @@ class DeviceController(private val context: Context) {
         if (!Settings.System.canWrite(context)) {
             return DeviceResult.NeedsSettings(
                 Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                "Allow NOVA to modify system brightness, then return. The requested brightness will be applied."
+                "Allow NOVA to modify system brightness, then return. Review and confirm again before the requested brightness is applied."
             )
         }
+        val resolver = context.contentResolver
+        var previousMode: Int? = null
+        var previousBrightness: Int? = null
+        var modeMayHaveChanged = false
+        fun restorePreviousSettings(): Boolean {
+            return try {
+                var restored = true
+                previousBrightness?.let { value ->
+                    restored = Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, value) && restored
+                }
+                previousMode?.let { mode ->
+                    restored = Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, mode) && restored
+                }
+                restored
+            } catch (_: Exception) { false }
+        }
         return try {
+            previousMode = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC)
+            previousBrightness = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, -1).takeIf { it in 0..255 }
             val value = (percent * 255f / 100f).toInt().coerceIn(1, 255)
-            val manual = Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
-            val updated = Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, value)
-            if (manual && updated) DeviceResult.Success("Screen brightness set to $percent%.")
-            else DeviceResult.Failure("Android did not accept the brightness setting.")
+            modeMayHaveChanged = true
+            val manual = Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            val updated = manual && Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, value)
+            if (updated) DeviceResult.Success("Screen brightness set to $percent%.")
+            else {
+                val restored = restorePreviousSettings()
+                DeviceResult.Failure(if (restored) "Android rejected the brightness change; previous system values were restored where available." else "Android rejected the brightness change and a full rollback was not confirmed. Check Android display settings.")
+            }
         } catch (_: SecurityException) {
-            DeviceResult.Failure("Android denied the brightness change. No other setting was changed.")
+            val restored = !modeMayHaveChanged || restorePreviousSettings()
+            DeviceResult.Failure(if (restored) "Android denied the brightness change; previous system values were restored where available." else "Android denied the brightness change and a full rollback was not confirmed. Check Android display settings.")
+        } catch (error: Exception) {
+            val restored = !modeMayHaveChanged || restorePreviousSettings()
+            DeviceResult.Failure(if (restored) error.message ?: "Could not change screen brightness; previous system values were restored where available." else "The brightness change failed and a full rollback was not confirmed. Check Android display settings.")
         }
     }
 

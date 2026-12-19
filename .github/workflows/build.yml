@@ -75,14 +75,14 @@ jobs:
             echo "No release key configured. Building a debug-signed installable APK and an unsigned release APK."
           fi
 
-      - name: Run JVM tests and build debug/release APKs
+      - name: Run JVM tests, compile Android tests, and build APKs
         working-directory: android
         run: |
           set -euo pipefail
           BUILD_LOG="$RUNNER_TEMP/nova-gradle-build.log"
           set +e
           ./gradlew --no-daemon --stacktrace --warning-mode all --max-workers=2 \
-            testDebugUnitTest assembleDebug assembleRelease > "$BUILD_LOG" 2>&1
+            testDebugUnitTest compileDebugAndroidTestJavaWithJavac assembleDebug assembleRelease > "$BUILD_LOG" 2>&1
           BUILD_STATUS=$?
           set -e
           if [ "$BUILD_STATUS" -ne 0 ]; then

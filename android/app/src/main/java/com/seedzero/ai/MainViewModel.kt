@@ -64,6 +64,7 @@ import kotlinx.coroutines.withContext
     val actionPlan: ActionPlan? = null,
     val actionRequest: String = "",
     val actionBusy: Boolean = false,
+    val modelMaintenanceBusy: Boolean = false,
     val actionPermission: String? = null,
     val actionSettings: String? = null,
     val actionAuthorizationStarted: Boolean = false,
@@ -96,9 +97,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val promptBuilder = PromptBuilder(store)
     private val mutableState = MutableStateFlow(MainUiState(settings = preferences.settings.value))
     val state: StateFlow<MainUiState> = mutableState.asStateFlow()
-    private var generationJob: Job? = null
-    private var modelImportJob: Job? = null
-    private var documentImportJob: Job? = null
+    @Volatile private var generationJob: Job? = null
+    @Volatile private var modelImportJob: Job? = null
+    @Volatile private var documentImportJob: Job? = null
+    @Volatile private var memoryUnloadJob: Job? = null
     private var confirmedMemory: String? = null
 
     init {
@@ -118,8 +120,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun backToChat() = navigate(AppScreen.CHAT)
 
+    private fun prepareForConversationSwitch(): Boolean {
+        val current = state.value
+        if (current.actionBusy && current.actionPlan != null) {
+            setStatus("A confirmed Android action is still in progress. Wait for it to finish before switching conversations.", false)
+            return false
+        }
+        if (current.actionPlan == null) return true
+        val history = try {
+            if (current.actionRequest.isNotBlank()) {
+                store.logAction(current.actionRequest, "chat", "Cancelled because the conversation changed before execution.", "cancelled")
+            }
+            store.actionHistory()
+        } catch (_: Exception) { current.actionHistory }
+        mutableState.update { it.copy(
+            actionPlan = null,
+            actionRequest = "",
+            actionBusy = false,
+            actionPermission = null,
+            actionSettings = null,
+            actionAuthorizationStarted = false,
+            actionChoices = emptyList(),
+            routineNextIndex = null,
+            actionHistory = history,
+            statusMessage = "Pending device action cancelled because the conversation changed.",
+            statusIsError = false
+        ) }
+        return true
+    }
+
     fun newConversation() {
         if (state.value.generating) { stopGeneration(); return }
+        if (!prepareForConversationSwitch()) return
         val id = store.newConversation()
         mutableState.update { it.copy(screen = AppScreen.CHAT, selectedConversationId = id, messages = emptyList(), streamingText = "", statusMessage = "") }
         refreshConversations()
@@ -127,6 +159,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectConversation(id: Long) {
         if (state.value.generating) { stopGeneration(); return }
+        if (!prepareForConversationSwitch()) return
         val conversation = store.listConversations().firstOrNull { it.id == id } ?: return
         mutableState.update { it.copy(screen = AppScreen.CHAT, selectedConversationId = id, messages = store.messages(id), streamingText = "", statusMessage = "") }
         refreshConversations()
@@ -143,11 +176,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun submitMessage(rawText: String) {
         val text = rawText.trim().take(8_000)
         if (text.isBlank()) return
-        if (state.value.generating) {
+        val currentState = state.value
+        if (currentState.generating) {
             setStatus("NOVA is still responding. Stop generation before sending another message.", error = false)
             return
         }
-        val conversationId = state.value.selectedConversationId.takeIf { it > 0 } ?: store.ensureConversation()
+        if (currentState.actionBusy || currentState.importingModel || currentState.modelMaintenanceBusy || currentState.actionPlan != null) {
+            setStatus("Wait for the model operation or pending device action to finish before sending another message.", error = false)
+            return
+        }
+        val conversationId = currentState.selectedConversationId.takeIf { it > 0 } ?: store.ensureConversation()
         mutableState.update { it.copy(screen = AppScreen.CHAT, selectedConversationId = conversationId, statusMessage = "", statusIsError = false) }
         try {
             store.addMessage(conversationId, "user", text)
@@ -185,12 +223,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun generate(conversationId: Long, userText: String, snapshot: DeviceSnapshot) {
         val appSettings = state.value.settings
         val config = appSettings.generationConfig()
+        engine.beginGenerationRequest()
         mutableState.update { it.copy(generating = true, streamingText = "", performanceSummary = "", statusMessage = "") }
         generationJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val turns = promptBuilder.build(conversationId, userText, config.contextTokens, appSettings.useSavedContext, snapshot)
-                val loaded = if (engine.isLoaded) com.seedzero.ai.ai.ModelLoadResult(true, 0, null) else modelManager.load()
-                if (!loaded.loaded) throw IllegalStateException(loaded.error ?: "Model could not be loaded.")
+                val loaded = modelManager.load()
+                if (!loaded.loaded && !engine.isStopRequested) throw IllegalStateException(loaded.error ?: "Model could not be loaded.")
                 val result = engine.generate(modelManager.modelPath(), turns, config) { delta ->
                     mutableState.update { current -> current.copy(streamingText = current.streamingText + delta) }
                 }
@@ -223,10 +262,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 throw cancelled
             } catch (error: Exception) {
+                val stoppedBeforeInference = engine.isStopRequested
+                if (stoppedBeforeInference) engine.finishCancelledRequest()
                 withContext(Dispatchers.Main) {
-                    val message = error.message ?: "Local inference failed."
-                    try { store.addMessage(conversationId, "assistant", message) } catch (_: Exception) { }
-                    mutableState.update { it.copy(generating = false, streamingText = "", statusMessage = message, statusIsError = true, messages = store.messages(conversationId)) }
+                    if (stoppedBeforeInference) {
+                        mutableState.update { it.copy(generating = false, streamingText = "", statusMessage = "Generation stopped.", statusIsError = false, modelInfo = modelManager.info()) }
+                    } else {
+                        val message = error.message ?: "Local inference failed."
+                        try { store.addMessage(conversationId, "assistant", message) } catch (_: Exception) { }
+                        mutableState.update { it.copy(generating = false, streamingText = "", statusMessage = message, statusIsError = true, messages = store.messages(conversationId)) }
+                    }
                 }
             } finally {
                 generationJob = null
@@ -245,11 +290,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onMemoryPressure(level: Int) {
+        if (memoryUnloadJob?.isActive == true) return
         if (state.value.generating) engine.stop()
-        viewModelScope.launch(Dispatchers.IO) {
-            try { modelManager.unload() } catch (_: Exception) { }
-            withContext(Dispatchers.Main) {
-                mutableState.update { it.copy(modelInfo = modelManager.info(), statusMessage = "Android reported critical memory pressure. NOVA stopped inference and unloaded the model from RAM; the model file and conversations remain stored.", statusIsError = false) }
+        val message = when {
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ->
+                "NOVA is no longer visible. It stopped inference and unloaded any model in RAM; the model file and conversations remain stored."
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ->
+                "Android requested memory for background apps. NOVA stopped inference and unloaded any model in RAM; the model file and conversations remain stored."
+            else ->
+                "Android reported critical memory pressure. NOVA stopped inference and unloaded any model in RAM; the model file and conversations remain stored."
+        }
+        mutableState.update { it.copy(modelMaintenanceBusy = true) }
+        memoryUnloadJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val outcome = try {
+                    modelManager.unload()
+                    message to false
+                } catch (error: Exception) {
+                    "Android requested memory, but NOVA could not unload the model: ${error.message ?: "unknown error"}" to true
+                }
+                withContext(Dispatchers.Main) {
+                    mutableState.update { it.copy(modelMaintenanceBusy = false, modelInfo = modelManager.info(), statusMessage = outcome.first, statusIsError = outcome.second) }
+                }
+            } finally {
+                memoryUnloadJob = null
             }
         }
     }
@@ -257,8 +321,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onHostResumed() {
         val current = state.value
         if (!current.actionAuthorizationStarted || current.actionPlan == null) return
-        mutableState.update { it.copy(actionAuthorizationStarted = false) }
-        performConfirmedAction(current.actionPlan, current.routineNextIndex ?: 0)
+        mutableState.update { it.copy(
+            actionAuthorizationStarted = false,
+            actionSettings = null,
+            statusMessage = "Review the action again, then tap Confirm and run to apply it.",
+            statusIsError = false
+        ) }
     }
 
     fun confirmDeviceAction() {
@@ -267,7 +335,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun performConfirmedAction(plan: ActionPlan, routineStartIndex: Int) {
-        if (state.value.actionBusy) return
+        if (state.value.actionBusy || state.value.generating || state.value.actionPlan != plan) return
         mutableState.update { it.copy(actionBusy = true, actionPermission = null, actionSettings = null, actionChoices = emptyList()) }
         viewModelScope.launch(Dispatchers.IO) {
             val result = try {
@@ -292,13 +360,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             mutableState.update { it.copy(actionBusy = false, actionSettings = result.needsSettings, statusMessage = result.message, statusIsError = false, routineNextIndex = result.routineNextIndex ?: routineStartIndex) }
             return
         }
-        if (plan.action is com.seedzero.ai.commands.DeviceAction.Routine) {
-            // Routine execution writes its own per-run audit entry after the final step.
-        } else {
-            store.logAction(state.value.actionRequest, "chat", result.message, if (result.succeeded) "completed" else "failed")
-        }
+        val history = try {
+            if (plan.action !is com.seedzero.ai.commands.DeviceAction.Routine) {
+                store.logAction(state.value.actionRequest, "chat", result.message, if (result.succeeded) "completed" else "failed")
+            }
+            store.actionHistory()
+        } catch (_: Exception) { state.value.actionHistory }
         mutableState.update { it.copy(
             actionPlan = null,
+            actionRequest = "",
             actionBusy = false,
             actionPermission = null,
             actionSettings = null,
@@ -307,7 +377,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             routineNextIndex = null,
             statusMessage = result.message,
             statusIsError = !result.succeeded,
-            actionHistory = store.actionHistory()
+            actionHistory = history
         ) }
     }
 
@@ -316,8 +386,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (granted) performConfirmedAction(plan, state.value.routineNextIndex ?: 0)
         else {
             val message = "Permission was not granted. Android action was not run."
-            store.logAction(state.value.actionRequest, "chat", message, "permission denied")
-            mutableState.update { it.copy(actionPlan = null, actionPermission = null, statusMessage = message, statusIsError = false, routineNextIndex = null) }
+            val history = try {
+                store.logAction(state.value.actionRequest, "chat", message, "permission denied")
+                store.actionHistory()
+            } catch (_: Exception) { state.value.actionHistory }
+            mutableState.update { it.copy(actionPlan = null, actionRequest = "", actionPermission = null, actionAuthorizationStarted = false, actionChoices = emptyList(), statusMessage = message, statusIsError = false, routineNextIndex = null, actionHistory = history) }
         }
     }
 
@@ -336,16 +409,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelDeviceAction() {
         if (state.value.actionBusy) return
         val request = state.value.actionRequest
-        mutableState.update { it.copy(actionPlan = null, actionBusy = false, actionPermission = null, actionSettings = null, actionAuthorizationStarted = false, actionChoices = emptyList(), routineNextIndex = null, statusMessage = "Cancelled. No pending device action was run.", statusIsError = false) }
-        if (request.isNotBlank()) store.logAction(request, "chat", "Cancelled before confirmation.", "cancelled")
+        val history = try {
+            if (request.isNotBlank()) store.logAction(request, "chat", "Cancelled before the action was applied.", "cancelled")
+            store.actionHistory()
+        } catch (_: Exception) { state.value.actionHistory }
+        mutableState.update { it.copy(actionPlan = null, actionRequest = "", actionBusy = false, actionPermission = null, actionSettings = null, actionAuthorizationStarted = false, actionChoices = emptyList(), routineNextIndex = null, actionHistory = history, statusMessage = "Cancelled. No pending device action was run.", statusIsError = false) }
     }
 
     fun chooseActionApp(packageName: String) {
+        if (state.value.actionBusy || state.value.generating) return
         val plan = state.value.actionPlan ?: return
         val nextIndex = state.value.routineNextIndex
         mutableState.update { it.copy(actionBusy = true, actionChoices = emptyList()) }
         viewModelScope.launch(Dispatchers.IO) {
-            val result = actionRouter.chooseApp(packageName, plan, nextIndex)
+            val result = try { actionRouter.chooseApp(packageName, plan, nextIndex) }
+            catch (error: Exception) { ActionExecution(error.message ?: "Android could not open that app.", false) }
             withContext(Dispatchers.Main) { handleActionResult(plan, nextIndex ?: 0, result) }
         }
     }
@@ -431,12 +509,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importModel(uri: Uri) {
-        if (state.value.importingModel || state.value.generating) return
+        if (state.value.importingModel || state.value.generating || state.value.actionBusy || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
         mutableState.update { it.copy(importingModel = true, importProgress = ModelImportProgress(0, 0), statusMessage = "", statusIsError = false) }
         modelImportJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val info = modelManager.import(uri) { progress -> mutableState.update { it.copy(importProgress = progress) } }
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main) {
                     mutableState.update { it.copy(importingModel = false, importProgress = null, modelInfo = info, statusMessage = "Model file imported and checked. Tap Load to validate it with llama.cpp.", statusIsError = false) }
                 }
             } catch (cancelled: CancellationException) {
@@ -457,27 +535,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadModel() {
-        if (state.value.generating || !modelManager.hasModel()) return
+        if (state.value.generating || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null || !modelManager.hasModel()) return
         mutableState.update { it.copy(actionBusy = true, statusMessage = "Loading model into RAM…", statusIsError = false) }
         viewModelScope.launch(Dispatchers.IO) {
-            val result = modelManager.load()
+            val result = try { modelManager.load() } catch (error: Exception) {
+                com.seedzero.ai.ai.ModelLoadResult(false, 0, error.message ?: "Model loading failed.")
+            }
             withContext(Dispatchers.Main) {
-                mutableState.update { it.copy(actionBusy = false, modelInfo = modelManager.info(), statusMessage = if (result.loaded) "Model loaded in ${result.durationMs / 1_000.0}s. The first prompt may take longer." else result.error ?: "Model load failed.", statusIsError = !result.loaded) }
+                val message = result.error ?: if (result.loaded) {
+                    "Model loaded in ${result.durationMs / 1_000.0}s. The first prompt may take longer."
+                } else "Model load failed."
+                mutableState.update { it.copy(actionBusy = false, modelInfo = modelManager.info(), statusMessage = message, statusIsError = !result.loaded) }
             }
         }
     }
 
     fun unloadModel() {
-        if (state.value.generating) return
+        if (state.value.generating || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
         mutableState.update { it.copy(actionBusy = true, statusMessage = "Unloading model…", statusIsError = false) }
         viewModelScope.launch(Dispatchers.IO) {
-            val message = try { modelManager.unload() } catch (error: Exception) { error.message ?: "Could not unload model." }
-            withContext(Dispatchers.Main) { mutableState.update { it.copy(actionBusy = false, modelInfo = modelManager.info(), statusMessage = message, statusIsError = false) } }
+            val result = try { modelManager.unload() to false } catch (error: Exception) { (error.message ?: "Could not unload model.") to true }
+            withContext(Dispatchers.Main) { mutableState.update { it.copy(actionBusy = false, modelInfo = modelManager.info(), statusMessage = result.first, statusIsError = result.second) } }
         }
     }
 
     fun deleteModel() {
-        if (state.value.generating) return
+        if (state.value.generating || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
         mutableState.update { it.copy(actionBusy = true) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -519,9 +602,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val decoder = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
                 val text = decoder.decode(ByteBuffer.wrap(bytes)).toString().removePrefix("\uFEFF")
                 require(text.length <= AssistantStore.MAX_DOCUMENT_CHARS) { "Text documents are limited to 250,000 characters." }
+                currentJob?.ensureActive()
                 val id = store.addDocument(name.substringBeforeLast('.', name).ifBlank { "Imported document" }, text)
                 store.logAction("Import document ${name.take(100)}", "document", "Stored locally as document $id.", "completed")
-                withContext(Dispatchers.Main) { mutableState.update { it.copy(importingDocument = false, documents = store.documents(), statusMessage = "Imported ${name.ifBlank { "document" }} as searchable local text.", statusIsError = false) } }
+                withContext(NonCancellable + Dispatchers.Main) { mutableState.update { it.copy(importingDocument = false, documents = store.documents(), statusMessage = "Imported ${name.ifBlank { "document" }} as searchable local text.", statusIsError = false) } }
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable + Dispatchers.Main) { mutableState.update { it.copy(importingDocument = false, statusMessage = "Document import cancelled.", statusIsError = false) } }
                 throw cancelled
@@ -612,6 +696,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelDeleteConversation() { mutableState.update { it.copy(confirmDeleteConversation = null) } }
     fun confirmDeleteConversation() {
         if (state.value.generating) { stopGeneration(); return }
+        if (!prepareForConversationSwitch()) return
         val conversation = state.value.confirmDeleteConversation ?: return
         store.deleteConversation(conversation.id)
         val next = store.listConversations().firstOrNull() ?: return
@@ -620,6 +705,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearConversationHistory() {
         if (state.value.generating) { stopGeneration(); return }
+        if (!prepareForConversationSwitch()) return
         store.clearConversationHistory()
         val next = store.listConversations().first()
         mutableState.update { it.copy(conversations = listOf(next), selectedConversationId = next.id, messages = emptyList(), statusMessage = "Conversation history cleared. Memories and documents were kept.", statusIsError = false) }
@@ -637,7 +723,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (text.isBlank()) mutableState.update { it.copy(searchResults = emptyList()) }
         else viewModelScope.launch(Dispatchers.IO) {
             val result = store.searchMessages(text)
-            mutableState.update { it.copy(searchResults = result) }
+            mutableState.update { current -> if (current.searchText == text) current.copy(searchResults = result) else current }
         }
     }
 
@@ -689,7 +775,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun setStatus(message: String, error: Boolean) { mutableState.update { it.copy(statusMessage = message, statusIsError = error) } }
 
     override fun onCleared() {
-        engine.stop()
+        engine.release()
         super.onCleared()
         store.close()
     }

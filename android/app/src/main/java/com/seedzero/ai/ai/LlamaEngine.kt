@@ -1,6 +1,9 @@
 package com.seedzero.ai.ai
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -68,6 +71,7 @@ class LlamaEngine {
     private val mutex = Mutex()
     @Volatile private var loaded = false
     @Volatile private var generating = false
+    @Volatile private var stopRequested = false
     @Volatile private var tokenCallback: ((String) -> Unit)? = null
     @Volatile private var tokenCount = 0
     private val utf8 = Utf8StreamDecoder()
@@ -91,14 +95,32 @@ class LlamaEngine {
 
     val isLoaded: Boolean get() = loaded
     val isGenerating: Boolean get() = generating
+    val isStopRequested: Boolean get() = stopRequested
+
+    /** Resets cancellation before a request starts, including prompt building and model loading. */
+    fun beginGenerationRequest() {
+        if (generating) return
+        stopRequested = false
+        if (available) nativeResetStop()
+    }
 
     suspend fun load(path: String): ModelLoadResult = mutex.withLock {
         if (!available) return@withLock ModelLoadResult(false, 0, "The native inference engine is unavailable in this build.")
+        if (stopRequested) return@withLock ModelLoadResult(false, 0, "Model loading was cancelled.")
         withContext(Dispatchers.IO) {
             val started = System.nanoTime()
             try {
-                if (loaded) nativeUnload()
+                if (loaded) {
+                    nativeUnload()
+                    loaded = false
+                }
+                if (stopRequested) return@withContext ModelLoadResult(false, 0, "Model loading was cancelled.")
                 loaded = nativeLoad(path)
+                if (stopRequested) {
+                    if (loaded) nativeUnload()
+                    loaded = false
+                    return@withContext ModelLoadResult(false, (System.nanoTime() - started) / 1_000_000L, "Model loading was cancelled.")
+                }
                 val elapsed = (System.nanoTime() - started) / 1_000_000L
                 ModelLoadResult(loaded, elapsed, if (loaded) null else "llama.cpp could not load this model. Check compatibility and available RAM.")
             } catch (error: OutOfMemoryError) {
@@ -118,43 +140,59 @@ class LlamaEngine {
         onDelta: (String) -> Unit
     ): GenerationResult = mutex.withLock {
         check(available) { "The native inference engine is unavailable in this build." }
-        withContext(Dispatchers.IO) {
-            val started = System.nanoTime()
-            if (!loaded) {
-                loaded = try { nativeLoad(modelPath) } catch (_: OutOfMemoryError) { false }
-                if (!loaded) throw IllegalStateException("The model could not be loaded. It may be too large for available RAM or incompatible with llama.cpp.")
-            }
-            val selected = config.validated()
-            val roles = turns.map { it.role }.toTypedArray()
-            val contents = turns.map { it.content }.toTypedArray()
-            tokenCount = 0
-            output = StringBuilder()
-            utf8.reset()
-            tokenCallback = onDelta
-            generating = true
-            nativeResetStop()
-            val result: Int
-            try {
-                result = nativeGenerate(
-                    roles, contents, selected.threads, selected.contextTokens, selected.maxTokens,
-                    selected.temperature, selected.topK, selected.topP, selected.repetitionPenalty
-                )
-                val finalText = utf8.finish()
-                if (finalText.isNotEmpty()) {
-                    output.append(finalText)
-                    onDelta(finalText)
+        try {
+            withContext(Dispatchers.IO) {
+                val started = System.nanoTime()
+                tokenCount = 0
+                output = StringBuilder()
+                utf8.reset()
+                if (stopRequested) {
+                    return@withContext GenerationResult("", stopped = true, tokens = 0, durationMs = max(1L, (System.nanoTime() - started) / 1_000_000L))
                 }
-            } finally {
-                generating = false
-                tokenCallback = null
+                if (!loaded) {
+                    loaded = try { nativeLoad(modelPath) } catch (_: OutOfMemoryError) { false }
+                    if (stopRequested) {
+                        if (loaded) nativeUnload()
+                        loaded = false
+                        return@withContext GenerationResult("", stopped = true, tokens = 0, durationMs = max(1L, (System.nanoTime() - started) / 1_000_000L))
+                    }
+                    if (!loaded) throw IllegalStateException("The model could not be loaded. It may be too large for available RAM or incompatible with llama.cpp.")
+                }
+                if (stopRequested) {
+                    return@withContext GenerationResult("", stopped = true, tokens = 0, durationMs = max(1L, (System.nanoTime() - started) / 1_000_000L))
+                }
+                val selected = config.validated()
+                val roles = turns.map { it.role }.toTypedArray()
+                val contents = turns.map { it.content }.toTypedArray()
+                tokenCallback = onDelta
+                generating = true
+                val result: Int
+                try {
+                    result = nativeGenerate(
+                        roles, contents, selected.threads, selected.contextTokens, selected.maxTokens,
+                        selected.temperature, selected.topK, selected.topP, selected.repetitionPenalty
+                    )
+                    val finalText = utf8.finish()
+                    if (finalText.isNotEmpty()) {
+                        output.append(finalText)
+                        onDelta(finalText)
+                    }
+                } finally {
+                    generating = false
+                    tokenCallback = null
+                }
+                if (result < 0) throw IllegalStateException(errorForCode(result, selected.contextTokens))
+                GenerationResult(
+                    output.toString().trim(),
+                    stopped = result == 1,
+                    tokens = tokenCount,
+                    durationMs = max(1L, (System.nanoTime() - started) / 1_000_000L)
+                )
             }
-            if (result < 0) throw IllegalStateException(errorForCode(result, selected.contextTokens))
-            GenerationResult(
-                output.toString().trim(),
-                stopped = result == 1,
-                tokens = tokenCount,
-                durationMs = max(1L, (System.nanoTime() - started) / 1_000_000L)
-            )
+        } finally {
+            // The native stop flag only applies to the request that set it.
+            stopRequested = false
+            if (available) nativeResetStop()
         }
     }
 
@@ -171,7 +209,24 @@ class LlamaEngine {
     }
 
     fun stop() {
-        if (available && generating) nativeStop()
+        stopRequested = true
+        if (available) nativeStop()
+    }
+
+    /** Clears a stop requested before native generation when prompt/model setup failed. */
+    fun finishCancelledRequest() {
+        if (generating) return
+        stopRequested = false
+        if (available) nativeResetStop()
+    }
+
+    /** Releases the process-global native model without blocking the UI lifecycle callback. */
+    fun release() {
+        stop()
+        if (!available) return
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try { unload() } catch (_: Exception) { }
+        }
     }
 
     suspend fun unload() = mutex.withLock {

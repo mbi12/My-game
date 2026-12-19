@@ -192,7 +192,7 @@ fun NovaApp(
                         }
                     },
                     actions = {
-                        IconButton(onClick = { viewModel.newConversation() }, enabled = !state.generating) {
+                        IconButton(onClick = { viewModel.newConversation() }, enabled = !state.generating && !state.actionBusy) {
                             Icon(Icons.Default.Add, contentDescription = "New conversation", tint = Mint)
                         }
                     },
@@ -433,10 +433,11 @@ private fun ChatScreen(
             onDraftChange = { draft = it.take(8_000) },
             onSend = {
                 val message = draft.trim()
-                if (message.isNotBlank() && !state.generating) { onSend(message); draft = ""; onConsumeSpeech() }
+                if (message.isNotBlank() && !state.generating && !state.actionBusy && !state.importingModel && !state.modelMaintenanceBusy && state.actionPlan == null) { onSend(message); draft = ""; onConsumeSpeech() }
             },
             onStop = onStop,
             isGenerating = state.generating,
+            isBusy = state.actionBusy || state.importingModel || state.modelMaintenanceBusy || state.actionPlan != null,
             onAttach = onAttach,
             onToggleSpeech = onToggleSpeech,
             speechListening = speechListening,
@@ -511,7 +512,10 @@ private fun MessageBubble(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.padding(start = 4.dp, top = 2.dp)) {
                     TextButton(onClick = { onFeedback(1) }, contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp)) { Text(if (message.feedback > 0) "✓ Useful" else "Useful", fontSize = 10.sp, color = if (message.feedback > 0) Mint else Muted) }
                     TextButton(onClick = { onFeedback(-1) }, contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp)) { Text(if (message.feedback < 0) "✓ Not right" else "Not right", fontSize = 10.sp, color = if (message.feedback < 0) Sky else Muted) }
-                    if (canSpeak) TextButton(onClick = { onSpeak(message.content) }, contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp)) { Text("Speak", fontSize = 10.sp, color = Muted) }
+                    if (canSpeak) {
+                        TextButton(onClick = { onSpeak(message.content) }, contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp)) { Text("Speak", fontSize = 10.sp, color = Muted) }
+                        TextButton(onClick = onStopSpeaking, contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp)) { Text("Stop voice", fontSize = 10.sp, color = Muted) }
+                    }
                 }
             }
         }
@@ -557,17 +561,20 @@ private fun ActionConfirmationCard(
             if (state.actionPermission != null) {
                 Text("Android permission needed. The action is still waiting for your approval.", color = Sky, fontSize = 12.sp)
                 OutlinedButton(onClick = { onPermission(state.actionPermission) }, modifier = Modifier.fillMaxWidth()) { Text("Grant Android permission") }
+                OutlinedButton(onClick = onCancel, enabled = !state.actionBusy, modifier = Modifier.fillMaxWidth()) { Text("Cancel pending action") }
             } else if (state.actionSettings != null) {
                 Text(state.statusMessage, color = Sky, fontSize = 12.sp)
                 Button(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) { Text("Open Android settings") }
+                OutlinedButton(onClick = onCancel, enabled = !state.actionBusy, modifier = Modifier.fillMaxWidth()) { Text("Cancel pending action") }
             } else if (state.actionAuthorizationStarted) {
-                Text("Waiting for you to return from Android settings…", color = Sky, fontSize = 12.sp)
+                Text("Waiting for you to return from Android settings. NOVA will ask you to confirm again before applying the action.", color = Sky, fontSize = 12.sp)
                 OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel pending action") }
             } else if (state.actionChoices.isNotEmpty()) {
                 Text("Choose the app you meant:", color = Sky, fontSize = 12.sp)
                 state.actionChoices.forEach { candidate ->
                     OutlinedButton(onClick = { onChooseApp(candidate.packageName) }, enabled = !state.actionBusy, modifier = Modifier.fillMaxWidth()) { Text(candidate.label) }
                 }
+                OutlinedButton(onClick = onCancel, enabled = !state.actionBusy, modifier = Modifier.fillMaxWidth()) { Text("Cancel pending action") }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(onClick = onConfirm, enabled = !state.actionBusy, modifier = Modifier.weight(1f)) {
@@ -590,6 +597,7 @@ private fun Composer(
     onSend: () -> Unit,
     onStop: () -> Unit,
     isGenerating: Boolean,
+    isBusy: Boolean,
     onAttach: () -> Unit,
     onToggleSpeech: () -> Unit,
     speechListening: Boolean,
@@ -597,7 +605,7 @@ private fun Composer(
 ) {
     Column(Modifier.fillMaxWidth().background(Panel).padding(horizontal = 10.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            IconButton(onClick = onAttach, enabled = !isGenerating) { Text("+", color = Mint, fontSize = 25.sp, fontWeight = FontWeight.Light) }
+            IconButton(onClick = onAttach, enabled = !isGenerating && !isBusy) { Text("+", color = Mint, fontSize = 25.sp, fontWeight = FontWeight.Light) }
             OutlinedTextField(
                 value = draft,
                 onValueChange = onDraftChange,
@@ -606,7 +614,7 @@ private fun Composer(
                 shape = RoundedCornerShape(22.dp),
                 maxLines = 5,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (!isGenerating) onSend() }),
+                keyboardActions = KeyboardActions(onSend = { if (!isGenerating && !isBusy) onSend() }),
                 colors = androidx.compose.material3.TextFieldDefaults.colors(
                     focusedContainerColor = Color(0xFF0D141D),
                     unfocusedContainerColor = Color(0xFF0D141D),
@@ -618,16 +626,16 @@ private fun Composer(
                 )
             )
             if (speechEnabled) {
-                TextButton(onClick = onToggleSpeech, enabled = !isGenerating) {
+                TextButton(onClick = onToggleSpeech, enabled = !isGenerating && !isBusy) {
                     Text(if (speechListening) "Stop" else "Mic", color = if (speechListening) Danger else Sky, fontSize = 12.sp)
                 }
             }
             IconButton(
                 onClick = if (isGenerating) onStop else onSend,
-                enabled = isGenerating || draft.isNotBlank(),
-                modifier = Modifier.clip(CircleShape).background(if (isGenerating) Color(0xFF492326) else if (draft.isNotBlank()) Mint else PanelRaised)
+                enabled = isGenerating || (!isBusy && draft.isNotBlank()),
+                modifier = Modifier.clip(CircleShape).background(if (isGenerating) Color(0xFF492326) else if (!isBusy && draft.isNotBlank()) Mint else PanelRaised)
             ) {
-                Icon(if (isGenerating) Icons.Default.Close else Icons.Default.Send, contentDescription = if (isGenerating) "Stop generation" else "Send message", tint = if (isGenerating) Danger else if (draft.isNotBlank()) Ink else Muted)
+                Icon(if (isGenerating) Icons.Default.Close else Icons.Default.Send, contentDescription = if (isGenerating) "Stop generation" else "Send message", tint = if (isGenerating) Danger else if (draft.isNotBlank() && !isBusy) Ink else Muted)
             }
         }
         Text("Messages are stored locally. Device actions require your confirmation.", modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 5.dp), fontSize = 9.sp, color = Muted)
@@ -897,15 +905,21 @@ private fun ModelScreen(state: MainUiState, viewModel: MainViewModel, onPickMode
                     CircularProgressIndicator(Modifier.size(20.dp), color = Mint, strokeWidth = 2.dp)
                     OutlinedButton(onClick = viewModel::cancelModelImport, modifier = Modifier.fillMaxWidth()) { Text("Cancel import") }
                 } else {
-                    Button(onClick = onPickModel, enabled = info.engineAvailable && !state.actionBusy && !state.generating, modifier = Modifier.fillMaxWidth()) { Text(if (info.imported) "Import / replace model" else "Choose GGUF model") }
+                    Button(onClick = onPickModel, enabled = info.engineAvailable && !state.actionBusy && !state.generating && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text(if (info.imported) "Import / replace model" else "Choose GGUF model") }
                     if (info.imported) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            FilledTonalButton(onClick = viewModel::loadModel, enabled = info.engineAvailable && !info.loaded && !state.actionBusy, modifier = Modifier.weight(1f)) { Text(if (info.loaded) "Loaded" else "Load") }
-                            OutlinedButton(onClick = viewModel::unloadModel, enabled = info.loaded && !state.actionBusy, modifier = Modifier.weight(1f)) { Text("Unload from RAM") }
+                            FilledTonalButton(onClick = viewModel::loadModel, enabled = info.engineAvailable && !info.loaded && !state.actionBusy && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text(if (info.loaded) "Loaded" else "Load") }
+                            OutlinedButton(onClick = viewModel::unloadModel, enabled = info.loaded && !state.actionBusy && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text("Unload from RAM") }
                         }
-                        OutlinedButton(onClick = onDelete, enabled = !state.actionBusy, modifier = Modifier.fillMaxWidth()) { Text("Delete stored model", color = Danger) }
+                        OutlinedButton(onClick = onDelete, enabled = !state.actionBusy && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text("Delete stored model", color = Danger) }
                     }
                 }
+            }
+        }
+        if (state.modelMaintenanceBusy) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = Mint, strokeWidth = 2.dp)
+                Text("Responding to Android's memory request…", color = Sky, fontSize = 12.sp)
             }
         }
         if (!info.engineAvailable) {
@@ -914,7 +928,7 @@ private fun ModelScreen(state: MainUiState, viewModel: MainViewModel, onPickMode
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0D1820)), shape = RoundedCornerShape(18.dp)) {
             Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("DEVICE CARE", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
-                Text("Loading checks Android's current available RAM. Battery saver, context size and CPU threads are configurable in Settings. NOVA stops inference when the app is backgrounded and unloads on critical memory pressure.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                Text("Loading checks Android's current available RAM. Battery saver, context size and CPU threads are configurable in Settings. NOVA stops inference when backgrounded; Android may request a model unload when the app is hidden or memory is low.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
             }
         }
     }
@@ -1107,4 +1121,7 @@ private fun formatBytes(bytes: Long): String {
 
 private fun formatDate(millis: Long): String = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(millis))
 
-private fun valueLabel(value: Int): String = if (value >= 1_024) "${value / 1_024}K" else value.toString()
+private fun valueLabel(value: Int): String = if (value >= 1_024) {
+    val kilobytes = value / 1_024.0
+    if (value % 1_024 == 0) "${value / 1_024}K" else "%.1fK".format(Locale.ROOT, kilobytes)
+} else value.toString()

@@ -234,10 +234,10 @@ Java_com_seedzero_ai_ai_LlamaEngine_nativeGenerate(
         using SamplerPtr = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
         SamplerPtr sampler(llama_sampler_chain_init(samplerParams), llama_sampler_free);
         if (!sampler) return -7;
+        llama_sampler_chain_add(sampler.get(), llama_sampler_init_penalties(64, std::clamp(static_cast<float>(repetitionPenalty), 0.8f, 1.5f), 0.0f, 0.0f));
         llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_k(std::clamp(static_cast<int>(topK), 1, 100)));
         llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_p(std::clamp(static_cast<float>(topP), 0.05f, 1.0f), 1));
         llama_sampler_chain_add(sampler.get(), llama_sampler_init_temp(std::clamp(static_cast<float>(temperature), 0.05f, 2.0f)));
-        llama_sampler_chain_add(sampler.get(), llama_sampler_init_penalties(64, std::clamp(static_cast<float>(repetitionPenalty), 0.8f, 1.5f), 0.0f, 0.0f));
         llama_sampler_chain_add(sampler.get(), llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
         jclass cls = env->GetObjectClass(self);
