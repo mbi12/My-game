@@ -162,6 +162,10 @@ jobs:
               print(f"  {path}")
           if not classes:
               raise SystemExit('No androidTest classes were compiled.')
+
+          # Also emit annotations, which are readable through the GitHub API.
+          print(f"::notice title=NOVA JVM test totals::total={total} passed={total - failures - errors - skipped} failures={failures} errors={errors} skipped={skipped}")
+          print("::notice title=NOVA androidTest classes compiled::" + ", ".join(sorted(os.path.basename(p)[:-6] for p in classes)))
           PY
 
       - name: Verify optimized llama.cpp and ggml compiler commands
