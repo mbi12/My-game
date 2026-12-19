@@ -92,7 +92,20 @@ jobs:
           BUILD_STATUS=$?
           if [ "$BUILD_STATUS" -ne 0 ]; then
             tail -n 60 "$BUILD_LOG"
-            DIAGNOSTICS=$(tail -n 60 "$BUILD_LOG" | python3 -c 'import sys; s=sys.stdin.read(); print(s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"), end="")')
+            DIAGNOSTICS=$(python3 - "$BUILD_LOG" <<'PY'
+          import re, sys
+          lines = open(sys.argv[1], encoding='utf-8', errors='replace').read().splitlines()
+          pattern = re.compile(r'FAILURE:|What went wrong:|error:|fatal error|cannot find symbol|cannot access|could not resolve|Could not find|CMake Error|ninja:|BUILD FAILED|Execution failed|Caused by:|Exception:|Task .* FAILED', re.I)
+          hits = [i for i, line in enumerate(lines) if pattern.search(line)]
+          selected = set()
+          for i in hits[-12:]:
+              selected.update(range(max(0, i - 2), min(len(lines), i + 6)))
+          if not selected:
+              selected.update(range(max(0, len(lines) - 60), len(lines)))
+          message = '\\n'.join(f'{i + 1}: {lines[i]}' for i in sorted(selected))[:12000]
+          print(message.replace('%', '%25').replace('\\r', '%0D').replace('\\n', '%0A'), end='')
+          PY
+          )
             echo "::error title=Gradle build failure details::$DIAGNOSTICS"
           fi
           exit "$BUILD_STATUS"
