@@ -38,7 +38,7 @@ class ElementMock {
   }
 }
 
-const elementIds = `installButton updateBanner updateTitle updateMessage applyUpdate dismissUpdate notice vocab examples responses steps chat emptyState score bar correct wrong query sendButton askForm lessonInput lessonOutput teach batchInput batchTeach batchStatus batchTrack batchBar practice inspect memory learningRate lrText backup restore indexDocument chooseDocument documentFile documentTitle documentText documentStatus documentList clearDocuments file clear reset checkAppUpdate`.split(/\s+/);
+const elementIds = [...new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]))];
 
 function createApp(seed = {}) {
   const elements = new Map(elementIds.map(id => [id, new ElementMock(id)]));
@@ -92,6 +92,8 @@ function createApp(seed = {}) {
   const api = vm.runInContext(`({
     addDocument, searchDocuments, predict, ask, validBrain, splitDocumentText,
     removeDocument, clearDocuments, importDocumentFile, exportBrain,
+    parseDeviceCommand, setupDeviceControls,
+    getDeviceControlPlugin: () => deviceControlPlugin,
     getBrain: () => brain,
     get brain() { return brain; }
   })`, context);
@@ -211,4 +213,69 @@ unavailableAIApp.api.ask('Tell me something new.');
 assert.equal(unavailableGenerationCalled, false, 'the app must not call native generation when the engine is unavailable');
 assert.ok(unavailableAIApp.elements.get('score').textContent.includes('unavailable'));
 
-console.log('Tests passed: notes import/retrieval, Q&A preservation, backup/restore, and local AI fallback/history/availability.');
+const batteryCommand = localAIApp.api.parseDeviceCommand('How much battery is left?');
+assert.equal(batteryCommand.type, 'status');
+assert.equal(batteryCommand.field, 'battery');
+const storageCommand = localAIApp.api.parseDeviceCommand('Free storage');
+assert.equal(storageCommand.field, 'storage');
+const volumeCommand = localAIApp.api.parseDeviceCommand('Set media volume to 80%');
+assert.equal(volumeCommand.action.type, 'volume');
+assert.equal(volumeCommand.action.percent, 80);
+const alarmCommand = localAIApp.api.parseDeviceCommand('Set an alarm for 7:30 AM');
+assert.equal(alarmCommand.action.type, 'alarm');
+assert.equal(alarmCommand.action.hour, 7);
+assert.equal(alarmCommand.action.minute, 30);
+assert.equal(localAIApp.api.parseDeviceCommand('Pause the music').type, 'unsupported-media');
+assert.equal(localAIApp.api.parseDeviceCommand('Set brightness to 2%').type, 'error');
+
+const browserDeviceApp = createApp();
+await browserDeviceApp.api.ask('Open camera');
+const browserActionReply = browserDeviceApp.elements.get('chat').children.find(child => child.className === 'bubble ai');
+assert.ok(browserActionReply?.textContent.includes('installed Seed Zero Android app'));
+
+const nativeDeviceApp = createApp();
+const deviceActions = [];
+const mockDevicePlugin = {
+  async getStatus() {
+    return {
+      batteryPercent: 82,
+      batteryTemperatureC: 31.5,
+      batteryCharging: true,
+      availableBytes: 2 * 1024 * 1024 * 1024,
+      totalBytes: 16 * 1024 * 1024 * 1024,
+      volumePercent: 40,
+      brightnessPercent: 55,
+      flashlightEnabled: false
+    };
+  },
+  async setFlashlight(options) {
+    deviceActions.push('flashlight:' + options.enabled);
+    return { enabled: options.enabled };
+  },
+  async setVolume(options) { deviceActions.push('volume:' + options.percent); return { percent: options.percent }; },
+  async setBrightness(options) { deviceActions.push('brightness:' + options.percent); return { percent: options.percent }; },
+  async openTarget(options) { deviceActions.push('open:' + options.target); },
+  async setAlarm(options) { deviceActions.push('alarm:' + options.hour + ':' + options.minute); }
+};
+const androidCapacitor = {
+  isNativePlatform: () => true,
+  getPlatform: () => 'android',
+  registerPlugin: name => {
+    assert.equal(name, 'DeviceControl');
+    return mockDevicePlugin;
+  }
+};
+await nativeDeviceApp.api.setupDeviceControls(androidCapacitor);
+assert.equal(nativeDeviceApp.elements.get('deviceBatteryValue').textContent, '82%');
+assert.equal(nativeDeviceApp.elements.get('deviceStorageValue').textContent, '2.0 GB free');
+await nativeDeviceApp.api.ask('Turn on flashlight');
+const confirmation = nativeDeviceApp.elements.get('chat').children.find(child => child.className === 'action-confirmation');
+assert.ok(confirmation, 'chat device actions should ask for explicit confirmation');
+assert.deepEqual(deviceActions, [], 'parsing a chat action must not operate the device');
+const runAction = confirmation.children[1].children[0];
+await runAction.click();
+assert.deepEqual(deviceActions, ['flashlight:true']);
+assert.equal(confirmation.attributes['data-state'], 'complete');
+assert.ok(confirmation.children[0].children[1].textContent.includes('turned on'));
+
+console.log('Tests passed: notes import/retrieval, Q&A preservation, backup/restore, local AI fallback, and explicit Android device-control intents.');

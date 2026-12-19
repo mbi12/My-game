@@ -46,7 +46,7 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
-      - name: Test notes retrieval and local AI fallback
+      - name: Test notes, local AI fallback, and Android device-control intents
         run: npm test
 
       - name: Sync web app into Android project
