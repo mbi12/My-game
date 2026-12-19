@@ -103,7 +103,7 @@ class DeviceCommandParserTest {
         assertEquals(DeviceAction.CreateFolder("school"), DeviceCommandParser.parse("Create a folder called School"))
         assertNull(DeviceCommandParser.parse("Open YouTube and search for artificial intelligence"))
         assertEquals(
-            listOf(DeviceAction.LaunchApp("youtube"), DeviceAction.YouTubeSearch("artificial intelligence")),
+            listOf(DeviceAction.LaunchApp("YouTube"), DeviceAction.YouTubeSearch("artificial intelligence")),
             DeviceCommandParser.parseSequence("Open YouTube and search for artificial intelligence")
         )
     }
