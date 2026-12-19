@@ -6,6 +6,7 @@ www/
 android/.gradle/
 android/build/
 android/app/build/
+android/app/src/main/cpp/llama.cpp/
 android/local.properties
 android/signing.env
 android/actions-secrets-manual.txt

@@ -6,8 +6,9 @@
   "scripts": {
     "test": "node scripts/test-offline-notes.mjs",
     "copy:web": "node scripts/copy-web-assets.mjs",
+    "android:native:prepare": "bash scripts/prepare-android-ai-engine.sh",
     "android:add": "npm run copy:web && cap add android",
-    "android:sync": "npm run copy:web && cap sync android",
+    "android:sync": "npm run copy:web && npm run android:native:prepare && cap sync android",
     "android:open": "cap open android",
     "android:debug": "npm run android:sync && cd android && ./gradlew assembleDebug",
     "android:release": "npm run android:sync && cd android && ./gradlew assembleRelease",

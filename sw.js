@@ -2,7 +2,7 @@
 
 // Bump this name whenever a new app release is published. A changed service
 // worker installs in the background and the app offers an in-app update prompt.
-const CACHE_NAME = "seed-zero-shell-v2";
+const CACHE_NAME = "seed-zero-shell-v3";
 const APP_SHELL = [
   "./",
   "./index.html",

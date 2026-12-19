@@ -324,7 +324,7 @@
       gap: 9px;
     }
 
-    input:not([type="range"]), textarea {
+    input:not([type="range"]), textarea, select {
       width: 100%;
       min-width: 0;
       border: 1px solid var(--border-strong);
@@ -336,11 +336,12 @@
       transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
     }
 
-    input:not([type="range"]) { min-height: 46px; padding: 12px 14px; }
+    input:not([type="range"]), select { min-height: 46px; padding: 12px 14px; }
+    select { appearance: none; }
     textarea { min-height: 78px; padding: 12px 14px; resize: vertical; line-height: 1.5; }
 
     input::placeholder, textarea::placeholder { color: #60758f; }
-    input:focus, textarea:focus {
+    input:focus, textarea:focus, select:focus {
       border-color: rgba(81, 230, 180, .68);
       background: #0a1826;
       box-shadow: 0 0 0 3px rgba(81, 230, 180, .08);
@@ -486,6 +487,7 @@
     .document-item-title { overflow: hidden; color: #d8e6f7; font-size: 11px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
     .document-item-meta { margin-top: 3px; color: var(--muted); font-size: 10px; }
     .document-item .button { min-height: 34px; flex: 0 0 auto; padding: 7px 9px; }
+    .local-ai-status { min-height: 20px; margin-top: 9px; }
     #documentFile, #file { display: none; }
 
     footer {
@@ -551,7 +553,7 @@
         <div class="orb" aria-hidden="true"></div>
         <div class="brand-copy">
           <h1>SEED ZERO</h1>
-          <div class="subtitle">Hybrid learning system</div>
+          <div class="subtitle">Hybrid learning + on-device AI</div>
         </div>
       </div>
       <div class="header-actions">
@@ -641,6 +643,26 @@
           </details>
         </section>
 
+        <section id="localAiCard" class="card" aria-labelledby="localAiHeading" hidden>
+          <div class="card-header"><span class="heading-icon" aria-hidden="true">✧</span><h3 id="localAiHeading">Local AI model</h3></div>
+          <p class="section-subtitle">Optional generative replies run on this device. Taught answers and matching notes still take priority.</p>
+          <div class="field-group">
+            <label class="field-label" for="localAiPerformance">Performance</label>
+            <select id="localAiPerformance">
+              <option value="battery">Battery saver · 2 threads, shorter replies</option>
+              <option value="balanced" selected>Balanced · 3 threads</option>
+              <option value="performance">Performance · 4 threads, longer replies</option>
+            </select>
+          </div>
+          <div class="button-row">
+            <button class="button button-green" id="importLocalModel" type="button">Import GGUF model</button>
+            <button class="button button-quiet" id="unloadLocalModel" type="button" disabled>Unload from RAM</button>
+          </div>
+          <button class="button button-red full" id="removeLocalModel" type="button" hidden>Remove stored model</button>
+          <div id="localAiStatus" class="helper local-ai-status" role="status" aria-live="polite">Choose a small instruction/chat GGUF model to enable local generation. No model is bundled or downloaded.</div>
+          <p class="helper">The model is stored privately on this device. Large models may exceed available memory or storage; a small quantized model is recommended. Importing a model is inference, not model training.</p>
+        </section>
+
         <section class="card" aria-labelledby="brainHeading">
           <div class="card-header"><span class="heading-icon" aria-hidden="true">✳</span><h3 id="brainHeading">Brain controls</h3></div>
           <div class="field-group">
@@ -664,7 +686,7 @@
 
         <section class="card" aria-labelledby="memoryHeading">
           <div class="card-header"><span class="heading-icon" aria-hidden="true">▤</span><h3 id="memoryHeading">Memory management</h3></div>
-          <p class="section-subtitle">Your learned data stays in this browser unless you export it.</p>
+          <p class="section-subtitle">Your learned brain stays on this device unless you export it.</p>
           <details class="document-details">
             <summary>Import notes for offline search</summary>
             <p class="helper batch-help">Paste notes or choose a plain-text or Markdown file. Seed Zero splits it into passages and searches them on this device; it does not upload your notes or generate new facts.</p>
@@ -699,7 +721,7 @@
       </aside>
     </div>
 
-    <footer>SEED ZERO v1.0.1 <span aria-hidden="true">·</span> PRIVATE BY DESIGN <span aria-hidden="true">·</span> NO ACCOUNT REQUIRED</footer>
+    <footer>SEED ZERO v3.0.0 <span aria-hidden="true">·</span> PRIVATE BY DESIGN <span aria-hidden="true">·</span> NO ACCOUNT REQUIRED</footer>
   </main>
 
   <script>
@@ -716,6 +738,7 @@
     const MAX_DOCUMENT_CHUNKS = 2000;
     const MAX_DOCUMENT_CHUNK_CHARS = 700;
     const KEY = "seed_zero_hybrid_v1";
+    const LOCAL_AI_HISTORY_KEY = "seed_zero_local_ai_history_v1";
     const DOCUMENT_STOP_WORDS = new Set([
       "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "do", "does", "for", "from", "how", "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "that", "the", "their", "this", "to", "was", "we", "what", "when", "where", "which", "who", "why", "with", "you", "your"
     ]);
@@ -728,6 +751,13 @@
     let documentIndex = [];
     let documentRevision = 0;
     let indexedDocumentRevision = -1;
+    let localAIPlugin = null;
+    let localAIModelImported = false;
+    let localAIEngineAvailable = true;
+    let localAIGenerating = false;
+    let currentLocalAIBubble = null;
+    let localAIHistory = [];
+    let localAIRequestId = 0;
 
     function randomArray(size, scale) {
       return Array.from({ length: size }, () => (Math.random() * 2 - 1) * scale);
@@ -1216,6 +1246,89 @@
       $("wrong").disabled = !enabled;
     }
 
+    function loadLocalAIHistory() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(LOCAL_AI_HISTORY_KEY) || "[]");
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+          .filter(turn => turn && typeof turn.user === "string" && typeof turn.ai === "string")
+          .slice(-30)
+          .map(turn => ({ user: turn.user.slice(0, 1200), ai: turn.ai.slice(0, 1600) }));
+      } catch (error) {
+        return [];
+      }
+    }
+
+    function saveLocalAIHistory() {
+      if (!localAIPlugin || !localAIModelImported) return;
+      try {
+        localStorage.setItem(LOCAL_AI_HISTORY_KEY, JSON.stringify(localAIHistory.slice(-30)));
+      } catch (error) {
+        $("notice").textContent = "Local AI chat history could not be saved. Your learned examples and notes are still stored separately in the brain.";
+      }
+    }
+
+    function rememberLocalAITurn(user, assistant) {
+      if (!localAIPlugin || !localAIModelImported || !user || !assistant) return;
+      localAIHistory.push({ user: String(user).slice(0, 1200), ai: String(assistant).slice(0, 1600) });
+      if (localAIHistory.length > 30) localAIHistory = localAIHistory.slice(-30);
+      saveLocalAIHistory();
+    }
+
+    function renderLocalAIHistory() {
+      for (const turn of localAIHistory) {
+        bubble(turn.user, "user");
+        bubble(turn.ai, "ai");
+      }
+    }
+
+    function setLocalAIGenerating(value) {
+      localAIGenerating = value;
+      $("query").disabled = value;
+      $("sendButton").textContent = value ? "Stop" : "Send ➤";
+    }
+
+    function formatLocalAIError(error) {
+      const message = error && error.message ? error.message : "The local model could not generate a reply.";
+      return message.replace(/^.*?Local generation failed\.\s*/i, "");
+    }
+
+    async function generateLocalAI(question) {
+      if (!localAIPlugin || !localAIEngineAvailable || !localAIModelImported || localAIGenerating) return false;
+      const requestId = ++localAIRequestId;
+      const reply = bubble("Thinking…", "ai");
+      currentLocalAIBubble = reply;
+      last = null;
+      feedbackButtons(false);
+      $("score").textContent = "Local AI · generating on this device…";
+      $("bar").style.width = "0%";
+      setLocalAIGenerating(true);
+
+      try {
+        const result = await localAIPlugin.generate({
+          question,
+          history: localAIHistory.slice(-6)
+        });
+        if (requestId !== localAIRequestId) return true;
+        const answer = String(result && result.text || "").trim();
+        reply.textContent = answer || (result && result.stopped ? "Generation stopped." : "No response generated.");
+        if (answer) rememberLocalAITurn(question, answer);
+        $("score").textContent = result && result.stopped
+          ? "Local AI · generation stopped"
+          : "Local AI · generated offline. Check important facts.";
+      } catch (error) {
+        if (requestId !== localAIRequestId) return true;
+        reply.textContent = formatLocalAIError(error);
+        $("score").textContent = "Local AI could not answer. Your taught examples and notes are unchanged.";
+      } finally {
+        if (requestId === localAIRequestId) {
+          currentLocalAIBubble = null;
+          setLocalAIGenerating(false);
+        }
+      }
+      return true;
+    }
+
     // Interface.
     function bubble(text, type) {
       const emptyState = $("emptyState");
@@ -1225,6 +1338,7 @@
       div.textContent = text;
       $("chat").appendChild(div);
       $("chat").scrollTop = $("chat").scrollHeight;
+      return div;
     }
 
     function system(text) {
@@ -1239,6 +1353,16 @@
       last = predict(text);
 
       if (!last) {
+        if (localAIPlugin && localAIModelImported) {
+          if (!localAIEngineAvailable) {
+            bubble("The local inference engine is unavailable in this app build.", "ai");
+            $("score").textContent = "Local AI is unavailable. Your taught examples and notes are unchanged.";
+            feedbackButtons(false);
+            return;
+          }
+          generateLocalAI(text);
+          return;
+        }
         bubble("???", "ai");
         $("score").textContent = "No sufficiently strong prediction. Teach a response or import notes.";
         $("bar").style.width = "0%";
@@ -1247,7 +1371,9 @@
       }
 
       if (last.kind === "document") {
-        bubble("From “" + last.title + "”:\n" + last.text, "ai");
+        const answer = "From “" + last.title + "”:\n" + last.text;
+        bubble(answer, "ai");
+        rememberLocalAITurn(text, answer);
         const percentage = Math.round(last.score * 100);
         $("score").textContent = last.source + " · Passage match: " + percentage + "%";
         $("bar").style.width = Math.max(0, Math.min(100, percentage)) + "%";
@@ -1257,6 +1383,7 @@
 
       const response = brain.outputs[last.index];
       bubble(response.text, "ai");
+      rememberLocalAITurn(text, response.text);
       const percentage = Math.round(last.score * 100);
       $("score").textContent = last.source + " · Match score: " + percentage + "%";
       $("bar").style.width = Math.max(0, Math.min(100, percentage)) + "%";
@@ -1522,6 +1649,14 @@
     }
 
     function clearChat() {
+      if (localAIGenerating && localAIPlugin) localAIPlugin.stop().catch(() => {});
+      localAIRequestId++;
+      localAIGenerating = false;
+      currentLocalAIBubble = null;
+      localAIHistory = [];
+      try { localStorage.removeItem(LOCAL_AI_HISTORY_KEY); } catch (error) {}
+      $("query").disabled = false;
+      $("sendButton").textContent = "Send ➤";
       $("chat").replaceChildren();
       const empty = document.createElement("div");
       empty.className = "empty-state";
@@ -1532,6 +1667,135 @@
       $("bar").style.width = "0%";
       last = null;
       feedbackButtons(false);
+    }
+
+    function isAndroidNativeApp(capacitor = window.Capacitor) {
+      return Boolean(capacitor && typeof capacitor.isNativePlatform === "function" &&
+        capacitor.isNativePlatform() && typeof capacitor.getPlatform === "function" &&
+        capacitor.getPlatform() === "android");
+    }
+
+    function formatLocalAIBytes(value) {
+      const bytes = Number(value);
+      if (!Number.isFinite(bytes) || bytes < 0) return "";
+      const units = ["B", "KB", "MB", "GB"];
+      let size = bytes;
+      let unit = 0;
+      while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
+      return size.toFixed(unit === 0 ? 0 : 1) + " " + units[unit];
+    }
+
+    function renderLocalAIStatus(info = {}) {
+      localAIModelImported = Boolean(info.modelImported);
+      localAIEngineAvailable = info.engineAvailable !== false;
+      const busy = Boolean(info.busy);
+      const status = $("localAiStatus");
+      if (!localAIEngineAvailable) {
+        status.textContent = "The local inference engine is unavailable in this app build. Reinstall a compatible signed Seed Zero update.";
+      } else if (localAIModelImported) {
+        const name = String(info.modelName || "GGUF model");
+        status.textContent = (info.loaded ? "Loaded in RAM: " : "Stored on this device: ") + name +
+          ". Unmatched questions can use this model offline.";
+      } else {
+        status.textContent = "No model imported. Choose a compatible instruction/chat GGUF file to enable generated replies.";
+      }
+      $("localAiPerformance").value = info.performance || "balanced";
+      $("importLocalModel").disabled = !localAIEngineAvailable || busy || localAIGenerating;
+      $("unloadLocalModel").disabled = !info.loaded || busy || localAIGenerating;
+      $("removeLocalModel").hidden = !localAIModelImported;
+      $("removeLocalModel").disabled = busy || localAIGenerating;
+      $("localAiPerformance").disabled = busy || localAIGenerating;
+    }
+
+    async function refreshLocalAIStatus() {
+      if (!localAIPlugin) return;
+      try {
+        renderLocalAIStatus(await localAIPlugin.getStatus());
+      } catch (error) {
+        $("localAiStatus").textContent = error && error.message
+          ? error.message
+          : "Could not read local model status.";
+      }
+    }
+
+    async function setupLocalAI(capacitor) {
+      if (!isAndroidNativeApp(capacitor) || typeof capacitor.registerPlugin !== "function") return;
+      const card = $("localAiCard");
+      if (!card) return;
+      card.hidden = false;
+      try {
+        localAIPlugin = capacitor.registerPlugin("LocalAI");
+      } catch (error) {
+        $("localAiStatus").textContent = "The local AI plugin is unavailable in this app build.";
+        return;
+      }
+
+      try {
+        localAIPlugin.addListener("token", event => {
+          if (!currentLocalAIBubble || !localAIGenerating) return;
+          currentLocalAIBubble.textContent = String(event && event.text || "");
+          $("chat").scrollTop = $("chat").scrollHeight;
+        }).catch(() => {});
+        localAIPlugin.addListener("modelImportProgress", event => {
+          const copied = formatLocalAIBytes(event && event.copiedBytes);
+          const total = formatLocalAIBytes(event && event.totalBytes);
+          $("localAiStatus").textContent = "Importing model: " + copied + (total ? " of " + total : "") + "…";
+        }).catch(() => {});
+        localAIPlugin.addListener("status", renderLocalAIStatus).catch(() => {});
+      } catch (error) {
+        $("localAiStatus").textContent = "Local AI events are unavailable in this app build.";
+      }
+
+      $("importLocalModel").addEventListener("click", async () => {
+        $("importLocalModel").disabled = true;
+        $("localAiStatus").textContent = "Choose a GGUF model. Seed Zero will validate and copy it into private app storage…";
+        try {
+          const result = await localAIPlugin.chooseModel();
+          if (result && result.cancelled) {
+            $("localAiStatus").textContent = "Model import cancelled. Your current model and learned brain are unchanged.";
+          } else {
+            await refreshLocalAIStatus();
+          }
+        } catch (error) {
+          $("localAiStatus").textContent = formatLocalAIError(error);
+        } finally {
+          await refreshLocalAIStatus();
+        }
+      });
+
+      $("unloadLocalModel").addEventListener("click", async () => {
+        $("unloadLocalModel").disabled = true;
+        try {
+          await localAIPlugin.unload();
+        } catch (error) {
+          $("localAiStatus").textContent = formatLocalAIError(error);
+        } finally {
+          await refreshLocalAIStatus();
+        }
+      });
+
+      $("removeLocalModel").addEventListener("click", async () => {
+        if (!confirm("Remove the stored GGUF model from this device? Your taught examples, notes, and brain backup stay unchanged.")) return;
+        $("removeLocalModel").disabled = true;
+        try {
+          await localAIPlugin.removeModel();
+          await refreshLocalAIStatus();
+        } catch (error) {
+          $("localAiStatus").textContent = formatLocalAIError(error);
+        } finally {
+          await refreshLocalAIStatus();
+        }
+      });
+
+      $("localAiPerformance").addEventListener("change", async event => {
+        try {
+          renderLocalAIStatus(await localAIPlugin.setPerformance({ mode: event.target.value }));
+        } catch (error) {
+          $("localAiStatus").textContent = formatLocalAIError(error);
+        }
+      });
+
+      await refreshLocalAIStatus();
     }
 
     async function setupPWA() {
@@ -1561,6 +1825,7 @@
         }
 
         const updater = capacitor.registerPlugin("AppUpdater");
+        setupLocalAI(capacitor);
         const applyButton = $("applyUpdate");
         let updateAvailable = false;
 
@@ -1779,6 +2044,11 @@
     // Controls.
     $("askForm").addEventListener("submit", event => {
       event.preventDefault();
+      if (localAIGenerating && localAIPlugin) {
+        $("sendButton").textContent = "Stopping…";
+        localAIPlugin.stop().catch(() => {});
+        return;
+      }
       const text = $("query").value.trim();
       $("query").value = "";
       ask(text);
@@ -1888,6 +2158,10 @@
     invalidateDocumentIndex();
     updateStats();
     renderDocuments();
+    if (isAndroidNativeApp()) {
+      localAIHistory = loadLocalAIHistory();
+      renderLocalAIHistory();
+    }
     system(brain.memory.length ? "Saved brain loaded." : "Untrained brain initialized. Awaiting first lesson.");
     setupPWA();
   </script>

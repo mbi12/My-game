@@ -1,6 +1,6 @@
 # SEED ZERO
 
-A local-first hybrid learning app that learns input/response associations from examples and can search your own notes offline. It combines exact recall with on-device sentence-vector retrieval, a small neural network, feedback, practice, imported text/Markdown notes, and JSON backups. Learning data stays on-device; there is no hosted AI model.
+A local-first learning app that learns input/response associations, searches your notes offline, and can optionally use an imported GGUF language model for generated replies on Android. Taught examples and matching note passages take priority; the local model is an inference fallback, not a model Seed Zero trains or a hosted AI service. The learned brain, imported notes, model file, and local AI chat history all stay on-device.
 
 ## Web version
 
@@ -14,7 +14,7 @@ Then open `http://localhost:4173`. A published web install requires HTTPS.
 
 ## Android app
 
-This repository now includes a native Android wrapper. Build a local debug APK with Node 22+, Java 21, and Android SDK 36 installed:
+This repository includes a native Android wrapper. Build a local debug APK with Node 22+, Java 21, Android SDK 36, NDK 27.2.12479018, and CMake 3.22.1 installed. The first Android sync downloads the pinned llama.cpp source from GitHub:
 
 ```sh
 npm ci
@@ -22,6 +22,12 @@ npm run android:debug
 ```
 
 The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. You can also open the Android project in Android Studio with `npm run android:open`.
+
+### V3 on-device model chat
+
+On a 64-bit ARM Android device, open **Local AI model → Import GGUF model** and choose a compatible instruction/chat model. The base app remains available on other supported Android devices, but native inference currently targets `arm64-v8a`. Seed Zero copies the model into private app storage, validates it, and uses llama.cpp on the CPU. No model weights are bundled or fetched by the app; you choose the `.gguf` file yourself. Imports are capped at 4 GB. Use a small quantized model; large files can exceed available storage or RAM. This is local inference with a pretrained model, not fine-tuning. When an imported model is available, it generates a reply only when no taught answer or sufficiently strong note passage matches. The performance menu trades battery use for reply length and speed.
+
+The V3 update keeps the existing `com.seedzero.app` package and original release signing key. The learned brain remains under `seed_zero_hybrid_v1`; the imported GGUF file is stored separately in app-private storage and survives signed in-place APK updates. Existing Android app-backup behavior is retained, with backup rules excluding the potentially multi-gigabyte model and any interrupted-import temporary file. **Export brain** backs up learned examples and imported notes, but not the GGUF model or Local AI chat history. Removing the model deletes only that model file; uninstalling the app or clearing app data removes all local data.
 
 ### Download and update the APK
 
@@ -40,7 +46,7 @@ hello => Hi there!
 what is your name? => I am Seed Zero.
 ```
 
-Blank lines and lines starting with `#` are ignored. Each batch accepts up to 1,000 valid pairs. Seed Zero is not pretrained, so its answers still need to come from examples you provide.
+Blank lines and lines starting with `#` are ignored. Each batch accepts up to 1,000 valid pairs. The learned association brain is not pretrained; its stored responses come from examples you provide. On Android, an optional imported GGUF model can generate separate local fallback replies.
 
 ## Import notes for offline search
 

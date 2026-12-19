@@ -14,6 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -35,12 +36,17 @@ jobs:
         uses: android-actions/setup-android@v4
 
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+        run: |
+          sdkmanager \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
 
       - name: Install JavaScript dependencies
         run: npm ci
 
-      - name: Test offline notes import and retrieval
+      - name: Test notes retrieval and local AI fallback
         run: npm test
 
       - name: Sync web app into Android project
@@ -80,7 +86,7 @@ jobs:
             exit 1
           fi
           cd android
-          ./gradlew --no-daemon assembleRelease
+          ./gradlew --no-daemon --max-workers=2 assembleRelease
 
       - name: Prepare APK and update manifest
         env:
@@ -104,6 +110,21 @@ jobs:
               json.dump(manifest, output, indent=2)
               output.write('\n')
           PY
+
+      - name: Verify in-place update identity against v1.0.1
+        run: |
+          BASELINE_APK="$RUNNER_TEMP/seed-zero-v1.0.1.apk"
+          curl --fail --location --retry 3 \
+            "https://github.com/mbi12/My-game/releases/download/v1.0.1/seed-zero.apk" \
+            --output "$BASELINE_APK"
+          APKANALYZER="$(find "$ANDROID_HOME" -type f -name apkanalyzer -print -quit)"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools/36.0.0" -type f -name apksigner -print -quit)"
+          if [ -z "$APKANALYZER" ] || [ -z "$APKSIGNER" ]; then
+            echo "Android SDK apkanalyzer or apksigner was not found." >&2
+            exit 1
+          fi
+          export PATH="$(dirname "$APKANALYZER"):$(dirname "$APKSIGNER"):$PATH"
+          scripts/verify-android-release-identity.sh dist/seed-zero.apk "$BASELINE_APK"
 
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v7
