@@ -1,59 +1,46 @@
-# SEED ZERO
+# NOVA · SEED ZERO
 
-A local-first learning app that learns input/response associations, searches your notes offline, and can optionally use an imported GGUF language model for generated replies on Android. Its Android-only **Controls** tab also reads basic battery/storage status and offers explicit, allowlisted phone shortcuts. Taught examples and matching note passages take priority; the local model is an inference fallback, not a model Seed Zero trains or a hosted AI service. The learned brain, imported notes, model file, and local AI chat history all stay on-device.
+NOVA is a native, offline-first Android assistant. Its Android UI is Kotlin + Jetpack Compose/Material 3; inference is performed in-process with a pinned llama.cpp CPU engine over a GGUF model that the user imports. It does not call a cloud AI API, bundle a model, or request Android's Internet permission.
 
-## Web version
+| Setting | Value |
+| --- | --- |
+| Android application ID | `com.seedzero.ai` |
+| Version | `4.0.0` · version code `400` |
+| Minimum Android | API 28 / Android 9 |
+| Native ABI | `arm64-v8a` |
+| Model | Import a compatible Qwen2.5 GGUF after installation; no model is downloaded or committed |
+| Local engine source | llama.cpp pinned by `scripts/prepare-android-ai-engine.sh` |
 
-Open `index.html` in a modern browser. To use its install prompt and offline cache locally, serve it on localhost:
+This is a separate Android identity from the predecessor `com.seedzero.app`. Android will install NOVA as a separate app; it cannot update that predecessor in place. Export the old SEED ZERO JSON backup and use NOVA's legacy import if you want to bring across supported text memories and documents. The previous neural weights are not compatible with this engine and are deliberately not loaded.
 
-```sh
-python3 -m http.server 4173
-```
+## Phone-only GitHub build
 
-Then open `http://localhost:4173`. A published web install requires HTTPS.
+The repository includes [`.github/workflows/build.yml`](.github/workflows/build.yml). Its workflow builds and tests the native Android project, verifies the APK identity and ARM64 library, and uploads a source-only ZIP plus APK artifacts. No computer, Termux, root, GMS, or model download is required to use that workflow. **No successful NOVA build is claimed until a completed workflow run is shown in GitHub Actions.**
 
-## Android app
+Follow the detailed [phone-only build, install, test and update guide](docs/NOVA-BUILD.md). In short:
 
-This repository includes a native Android wrapper. Build a local debug APK with Node 22+, Java 21, Android SDK 36, NDK 27.2.12479018, and CMake 3.22.1 installed. The first Android sync downloads the pinned llama.cpp source from GitHub:
+1. Open this repository in GitHub on the phone and go to **Actions → Build NOVA Android → Run workflow** on the current branch.
+2. Download the `nova-android-…` artifact from a successful run.
+3. Extract it in Android Files and install `nova-debug.apk` for first-run testing. The release APK is installable only if the repository's stable Android signing secrets are configured.
+4. Import your own `.gguf` model in NOVA. It is copied into private app storage and never included in the GitHub artifact.
 
-```sh
-npm ci
-npm run android:debug
-```
+## Phase 1 in this source
 
-The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. You can also open the Android project in Android Studio with `npm run android:open`.
+- Native Compose chat with local SQLite conversations, message search and explicit cancellation.
+- GGUF SAF import, header/version checks, cancellation, free-space checks, load-time compatibility/RAM checks, previous-model rollback, and explicit unload/delete controls.
+- Streaming JNI inference with bounded CPU/context/output settings and llama.cpp prompt formatting.
+- Confirmed local memories, document text import/retrieval, and an atomic importer for the predecessor SEED ZERO v1 JSON format.
+- Current Android battery, RAM, thermal and storage readings; deterministic device-action previews that require confirmation before running; Android permission and settings handoff; user-created confirmed routines.
+- Optional Android on-device speech recognition on API 31+ and an installed, explicitly local TTS voice. NOVA does not fall back to online recognition or synthesis.
+- JVM tests for bounded inference settings and the strict device-command parser.
 
-### On-device model chat
+PDF/image OCR, automatic/self-training of model weights, accessibility-service operation, notification reading/replies, and the floating overlay are not implemented in this Phase 1 APK. Speech recognition availability depends on the Android device's installed offline recognizer. Model speed, RAM use, heat, battery draw, Huawei-specific behavior, and system-action outcomes still need testing on a physical phone; no performance results are fabricated.
 
-On a 64-bit ARM Android device, open **Settings → Local AI model → Import GGUF model** and choose a compatible instruction/chat model. The base app remains available on other supported Android devices, but native inference currently targets `arm64-v8a`. Seed Zero copies the model into private app storage, validates it, and uses llama.cpp on the CPU. No model weights are bundled or fetched by the app; you choose the `.gguf` file yourself. Imports are capped at 4 GB. Use a small quantized model; large files can exceed available storage or RAM. This is local inference with a pretrained model, not fine-tuning. When an imported model is available, it generates a reply only when no taught answer or sufficiently strong note passage matches. The performance menu trades battery use for reply length and speed.
+## Privacy and action safety
 
-### Android device controls
+- The APK manifest contains no `android.permission.INTERNET`; app databases and imported model/document files stay in private local storage. Android app backup is disabled. No ads, analytics, accounts, or telemetry are included.
+- Camera permission is requested only when the user confirms a flashlight action; microphone permission is requested only for voice input. Brightness and Do Not Disturb remain subject to Android's separate settings/access screens.
+- Wi-Fi/Bluetooth and alarms/timers are handed to Android system UI rather than bypassing platform protections. Actions are parsed by a narrow deterministic command parser, previewed, and not run until the user confirms. Routines show their saved steps before execution.
+- Cancel model/document imports without replacing existing data; stop generation in chat. NOVA runs no inference while idle; a loaded model remains resident in RAM until you unload it or Android reports critical memory pressure. Generation is stopped when the app backgrounds.
 
-The **Controls** tab is available only in the installed Android app. It shows battery percentage/temperature, available space on Android's data partition, and media-stream volume; it can toggle the torch, set media volume, set screen brightness, open the camera/settings/calculator app when present, and open the Clock alarm screen for you to review. Camera permission is requested only when turning on the torch. Brightness changes use Android's separate system-write access screen; no value is written before the user returns and confirms that access.
-
-Phone actions parsed from chat are never executed by a model or by text alone: Seed Zero displays a separate **Run action** confirmation first. The chat allowlist is limited to the named shortcuts and basic status queries. System-wide playback controls are intentionally not included because Android restricts controlling another app's media session; use the music app, notification shade, or lock screen instead. Browser/PWA builds keep the learning features but do not access Android controls. Physical-device testing is still required for permissions and OEM-specific intents.
-
-The V3 update keeps the existing `com.seedzero.app` package and original release signing key. The learned brain remains under `seed_zero_hybrid_v1`; the imported GGUF file is stored separately in app-private storage and survives signed in-place APK updates. Existing Android app-backup behavior is retained, with backup rules excluding the potentially multi-gigabyte model and any interrupted-import temporary file. **Export brain** backs up learned examples and imported notes, but not the GGUF model or Local AI chat history. Removing the model deletes only that model file; uninstalling the app or clearing app data removes all local data.
-
-### Download and update the APK
-
-A signed APK is built by `.github/workflows/android-apk.yml`. Releases are published to this public repository's GitHub Releases; the app checks the latest stable release from **Settings → Check for app updates**. When one is available, choose **Download & install**. Android will ask you to allow installs from Seed Zero (the first time) and confirm each APK update; Android does not permit a sideloaded app to silently replace itself.
-
-For release builds, generate a private signing key with `npm run android:signing:generate`. This creates an ignored keystore and `android/signing.env`; back up both securely. Source the env file before a local release build: `source android/signing.env && npm run android:release`. To configure the four GitHub Actions secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`), run `npm run android:signing:publish` with a GitHub CLI login that has Actions-secrets write access. Reuse the same key for every release, or Android will refuse to update an existing installation. The workflow uploads an APK artifact for manual runs and publishes APK/update metadata for `v*` tags. Increase `versionCode` and update `versionName` in `android/app/build.gradle` for each release.
-
-The native updater verifies the APK checksum and package/version before handing it to Android's installer. The Android app keeps its brain in on-device WebView storage. Installing a newer APK **over the existing app** preserves that app data: the package ID remains `com.seedzero.app`, and every update must use the same private signing key and a higher `versionCode`. Do not uninstall Seed Zero, clear its storage, or install a build signed with a different key if you want to keep the brain. The first move from a browser/PWA to Android is a separate app storage area, so export a brain JSON backup in the old app and import it once in Android. Back up before changing devices or clearing app storage.
-
-## Batch teaching
-
-Open **Memory → Teach a response → Import a batch of lessons** and paste one pair per line, separated by `=>` or a tab:
-
-```text
-hello => Hi there!
-what is your name? => I am Seed Zero.
-```
-
-Blank lines and lines starting with `#` are ignored. Each batch accepts up to 1,000 valid pairs. The learned association brain is not pretrained; its stored responses come from examples you provide. On Android, an optional imported GGUF model can generate separate local fallback replies.
-
-## Import notes for offline search
-
-To add existing information without writing Q&A pairs, open **Memory → Offline notes → Manage notes library**. Paste text or choose a `.txt`, `.md`, or `.markdown` file. Seed Zero splits the text into short passages and searches them on-device; a matching passage is shown with its document title. This is local retrieval, not generated answers, and it does not upload your notes. Each note can contain up to 250,000 characters, with up to 1,000,000 total indexed characters. Imported notes are included in **Export brain** backups and remain on-device across signed in-place app updates.
+See [docs/NOVA-BUILD.md](docs/NOVA-BUILD.md) for build/install/update details and [docs/v3-android-build-review.md](docs/v3-android-build-review.md) for historical predecessor-app notes. Those historical build results are not results for NOVA.

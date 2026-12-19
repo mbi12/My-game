@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">Seed Zero</string>
-    <string name="title_activity_main">Seed Zero</string>
-    <string name="package_name">com.seedzero.app</string>
-    <string name="custom_url_scheme">com.seedzero.app</string>
+    <string name="app_name">NOVA</string>
+    <string name="title_activity_main">NOVA · SEED ZERO</string>
+    <string name="package_name">com.seedzero.ai</string>
+    <string name="custom_url_scheme">com.seedzero.ai</string>
 </resources>

@@ -1,0 +1,318 @@
+package com.seedzero.ai.commands
+
+import android.Manifest
+import android.app.ActivityManager
+import android.app.NotificationManager
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Debug
+import android.os.Environment
+import android.os.PowerManager
+import android.os.StatFs
+import android.provider.AlarmClock
+import android.provider.MediaStore
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
+
+ data class DeviceSnapshot(
+    val batteryPercent: Int?,
+    val charging: Boolean?,
+    val batteryTemperatureC: Double?,
+    val availableRamBytes: Long,
+    val totalRamBytes: Long,
+    val appPssBytes: Long,
+    val availableStorageBytes: Long,
+    val totalStorageBytes: Long,
+    val androidVersion: String,
+    val deviceModel: String,
+    val network: String,
+    val thermalStatus: String,
+    val currentTime: String
+)
+
+data class LaunchCandidate(val label: String, val packageName: String)
+
+sealed class DeviceResult {
+    data class Success(val message: String) : DeviceResult()
+    data class NeedsPermission(val permission: String, val message: String) : DeviceResult()
+    data class NeedsSettings(val action: String, val message: String) : DeviceResult()
+    data class ChooseApp(val candidates: List<LaunchCandidate>) : DeviceResult()
+    data class Failure(val message: String) : DeviceResult()
+}
+
+/** Android framework integration. No shell commands, root, server, Play Services or Internet. */
+class DeviceController(private val context: Context) {
+    private val audio by lazy { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    private val camera by lazy { context.getSystemService(Context.CAMERA_SERVICE) as CameraManager }
+
+    fun snapshot(): DeviceSnapshot {
+        val battery = context.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val percent = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else null
+        val status = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+            ?: BatteryManager.BATTERY_STATUS_UNKNOWN
+        val charging = when (status) {
+            BatteryManager.BATTERY_STATUS_CHARGING, BatteryManager.BATTERY_STATUS_FULL -> true
+            BatteryManager.BATTERY_STATUS_DISCHARGING, BatteryManager.BATTERY_STATUS_NOT_CHARGING -> false
+            else -> null
+        }
+        val temperature = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+            ?.takeIf { it != Int.MIN_VALUE }?.div(10.0)
+
+        val memory = ActivityManager.MemoryInfo()
+        (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(memory)
+        val debug = Debug.MemoryInfo()
+        Debug.getMemoryInfo(debug)
+        val stat = StatFs(Environment.getDataDirectory().path)
+        val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val network = readNetwork()
+        val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            thermalName(power.currentThermalStatus)
+        } else "Not reported"
+
+        return DeviceSnapshot(
+            batteryPercent = percent,
+            charging = charging,
+            batteryTemperatureC = temperature,
+            availableRamBytes = memory.availMem,
+            totalRamBytes = memory.totalMem,
+            appPssBytes = debug.totalPss.toLong() * 1024L,
+            availableStorageBytes = stat.availableBytes,
+            totalStorageBytes = stat.totalBytes,
+            androidVersion = Build.VERSION.RELEASE ?: "Unknown",
+            deviceModel = "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().ifBlank { "Android device" },
+            network = network,
+            thermalStatus = thermal,
+            currentTime = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date())
+        )
+    }
+
+    fun setFlashlight(enabled: Boolean): DeviceResult {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return DeviceResult.NeedsPermission(Manifest.permission.CAMERA, "Camera permission is used only to operate the torch.")
+        }
+        return try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return DeviceResult.Failure("Flashlight control requires Android 6 or newer.")
+            val id = camera.cameraIdList.firstOrNull { cameraId ->
+                camera.getCameraCharacteristics(cameraId).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                    camera.getCameraCharacteristics(cameraId).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: camera.cameraIdList.firstOrNull { cameraId ->
+                camera.getCameraCharacteristics(cameraId).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return DeviceResult.Failure("This device does not have an available camera flashlight.")
+            camera.setTorchMode(id, enabled)
+            DeviceResult.Success(if (enabled) "Flashlight turned on." else "Flashlight turned off.")
+        } catch (_: CameraAccessException) {
+            DeviceResult.Failure("Android could not access the flashlight. Close any app currently using the camera and try again.")
+        } catch (_: SecurityException) {
+            DeviceResult.Failure("Android did not grant camera access for the flashlight.")
+        } catch (error: Exception) {
+            DeviceResult.Failure(error.message ?: "Flashlight control failed.")
+        }
+    }
+
+    fun setVolume(percent: Int): DeviceResult {
+        if (percent !in 0..100) return DeviceResult.Failure("Volume must be between 0 and 100 percent.")
+        return try {
+            val minimum = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) audio.getStreamMinVolume(AudioManager.STREAM_MUSIC) else 0
+            val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val value = minimum + ((maximum - minimum) * percent / 100f).toInt()
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0)
+            DeviceResult.Success("Media volume set to $percent%.")
+        } catch (_: SecurityException) {
+            DeviceResult.Failure("Android did not allow the media volume change.")
+        } catch (error: Exception) {
+            DeviceResult.Failure(error.message ?: "Could not change media volume.")
+        }
+    }
+
+    fun changeVolume(deltaPercent: Int): DeviceResult {
+        val minimum = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) audio.getStreamMinVolume(AudioManager.STREAM_MUSIC) else 0
+        val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (maximum <= minimum) return DeviceResult.Failure("Media volume is fixed on this device.")
+        val current = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val currentPercent = ((current - minimum) * 100f / (maximum - minimum)).toInt()
+        return setVolume((currentPercent + deltaPercent).coerceIn(0, 100))
+    }
+
+    fun currentVolumePercent(): Int {
+        val minimum = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) audio.getStreamMinVolume(AudioManager.STREAM_MUSIC) else 0
+        val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val current = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+        return if (maximum <= minimum) 0 else ((current - minimum) * 100f / (maximum - minimum)).toInt().coerceIn(0, 100)
+    }
+
+    fun setBrightness(percent: Int): DeviceResult {
+        if (percent !in 5..100) return DeviceResult.Failure("Brightness must be between 5 and 100 percent.")
+        if (!Settings.System.canWrite(context)) {
+            return DeviceResult.NeedsSettings(
+                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                "Allow NOVA to modify system brightness, then return. The requested brightness will be applied."
+            )
+        }
+        return try {
+            val value = (percent * 255f / 100f).toInt().coerceIn(1, 255)
+            val manual = Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            val updated = Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, value)
+            if (manual && updated) DeviceResult.Success("Screen brightness set to $percent%.")
+            else DeviceResult.Failure("Android did not accept the brightness setting.")
+        } catch (_: SecurityException) {
+            DeviceResult.Failure("Android denied the brightness change. No other setting was changed.")
+        }
+    }
+
+    fun restoreAutomaticBrightness(): DeviceResult {
+        if (!Settings.System.canWrite(context)) {
+            return DeviceResult.NeedsSettings(Settings.ACTION_MANAGE_WRITE_SETTINGS, "Allow NOVA to modify system brightness, then return to restore automatic brightness.")
+        }
+        return try {
+            val updated = Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC)
+            if (updated) DeviceResult.Success("Automatic screen brightness restored.") else DeviceResult.Failure("Android did not accept the brightness setting.")
+        } catch (_: SecurityException) {
+            DeviceResult.Failure("Android denied the brightness change.")
+        }
+    }
+
+    fun openSettings(action: String): DeviceResult {
+        val intent = when (action.lowercase(Locale.ROOT)) {
+            "wifi", "wi-fi" -> Intent(Settings.ACTION_WIFI_SETTINGS)
+            "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+            "battery" -> Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS)
+            "notifications", "do not disturb", "dnd" -> Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+            else -> Intent(Settings.ACTION_SETTINGS)
+        }
+        return start(intent, "Android ${action.replaceFirstChar { it.uppercase() }} settings opened.")
+    }
+
+    fun openCamera(): DeviceResult = start(
+        Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA),
+        "Camera opened. NOVA does not capture or upload photos."
+    )
+
+    fun openCalculator(): DeviceResult {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALCULATOR)
+        return start(intent, "Calculator opened.")
+    }
+
+    fun openAlarm(hour: Int, minute: Int): DeviceResult {
+        if (hour !in 0..23 || minute !in 0..59) return DeviceResult.Failure("Choose a valid alarm time.")
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM)
+            .putExtra(AlarmClock.EXTRA_HOUR, hour)
+            .putExtra(AlarmClock.EXTRA_MINUTES, minute)
+            .putExtra(AlarmClock.EXTRA_MESSAGE, "NOVA")
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+        return start(intent, "Clock opened to review and save your alarm.")
+    }
+
+    fun openTimer(seconds: Int): DeviceResult {
+        if (seconds !in 1..86_400) return DeviceResult.Failure("Timer duration must be between 1 second and 24 hours.")
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER)
+            .putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            .putExtra(AlarmClock.EXTRA_MESSAGE, "NOVA")
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+        return start(intent, "Clock opened to review and start your timer.")
+    }
+
+    fun setDoNotDisturb(enabled: Boolean): DeviceResult {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return DeviceResult.Failure("Do Not Disturb access requires Android 6 or newer.")
+        if (!manager.isNotificationPolicyAccessGranted) {
+            return DeviceResult.NeedsSettings(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS, "Android requires you to grant Do Not Disturb access in system settings.")
+        }
+        return try {
+            manager.setInterruptionFilter(if (enabled) NotificationManager.INTERRUPTION_FILTER_NONE else NotificationManager.INTERRUPTION_FILTER_ALL)
+            DeviceResult.Success(if (enabled) "Do Not Disturb enabled." else "Do Not Disturb disabled.")
+        } catch (error: Exception) {
+            DeviceResult.Failure(error.message ?: "Could not change Do Not Disturb.")
+        }
+    }
+
+    fun launchableApps(): List<LaunchCandidate> {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val manager = context.packageManager
+        val resolved = if (Build.VERSION.SDK_INT >= 33) {
+            manager.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            manager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+        }
+        return resolved.mapNotNull { info ->
+            val packageName = info.activityInfo?.packageName ?: return@mapNotNull null
+            val label = info.loadLabel(manager)?.toString()?.trim().orEmpty()
+            if (label.isBlank() || packageName == context.packageName) null else LaunchCandidate(label, packageName)
+        }.distinctBy { it.packageName }.sortedBy { it.label.lowercase(Locale.ROOT) }
+    }
+
+    fun launchApp(query: String): DeviceResult {
+        val clean = query.trim().take(80)
+        if (clean.isBlank()) return DeviceResult.Failure("Tell me which app to open.")
+        val apps = launchableApps()
+        val lower = clean.lowercase(Locale.ROOT)
+        val matches = apps.filter { it.label.lowercase(Locale.ROOT) == lower }
+            .ifEmpty { apps.filter { it.label.lowercase(Locale.ROOT).contains(lower) } }
+        if (matches.isEmpty()) return DeviceResult.Failure("I could not find a launchable app named “$clean”.")
+        if (matches.size > 1) return DeviceResult.ChooseApp(matches.take(6))
+        val intent = context.packageManager.getLaunchIntentForPackage(matches.first().packageName)
+            ?: return DeviceResult.Failure("Android has no launch intent for ${matches.first().label}.")
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return start(intent, "${matches.first().label} opened.")
+    }
+
+    fun launchPackage(packageName: String): DeviceResult {
+        val candidate = launchableApps().firstOrNull { it.packageName == packageName }
+            ?: return DeviceResult.Failure("That application is no longer available.")
+        val intent = context.packageManager.getLaunchIntentForPackage(candidate.packageName)
+            ?: return DeviceResult.Failure("Android has no launch intent for ${candidate.label}.")
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return start(intent, "${candidate.label} opened.")
+    }
+
+    private fun start(intent: Intent, success: String): DeviceResult = try {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (intent.resolveActivity(context.packageManager) == null) DeviceResult.Failure("No compatible Android app is available for that action.")
+        else {
+            context.startActivity(intent)
+            DeviceResult.Success(success)
+        }
+    } catch (_: ActivityNotFoundException) {
+        DeviceResult.Failure("No compatible Android app is available for that action.")
+    } catch (error: Exception) {
+        DeviceResult.Failure(error.message ?: "Android could not complete that action.")
+    }
+
+    private fun readNetwork(): String {
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = manager.activeNetwork ?: return "Offline"
+        val capabilities = manager.getNetworkCapabilities(network) ?: return "Unknown"
+        return when {
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Mobile data"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+            else -> "Connected"
+        }
+    }
+
+    private fun thermalName(status: Int): String = when (status) {
+        PowerManager.THERMAL_STATUS_NONE -> "Normal"
+        PowerManager.THERMAL_STATUS_LIGHT -> "Light"
+        PowerManager.THERMAL_STATUS_MODERATE -> "Moderate"
+        PowerManager.THERMAL_STATUS_SEVERE -> "Severe"
+        PowerManager.THERMAL_STATUS_CRITICAL -> "Critical"
+        PowerManager.THERMAL_STATUS_EMERGENCY -> "Emergency"
+        PowerManager.THERMAL_STATUS_SHUTDOWN -> "Shutdown imminent"
+        else -> "Unknown"
+    }
+}

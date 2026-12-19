@@ -1,0 +1,170 @@
+name: Build NOVA Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - arena/2cb8ef5e-my-game
+    tags:
+      - "nova-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nova-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build NOVA 4.0.0 (ARM64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK and native build tools
+        run: |
+          sdkmanager \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Prepare pinned llama.cpp source
+        run: bash scripts/prepare-android-ai-engine.sh
+
+      - name: Configure optional stable release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          any_secret=0
+          for value in "$ANDROID_KEYSTORE_BASE64" "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD"; do
+            if [ -n "$value" ]; then any_secret=1; fi
+          done
+          all_secrets=1
+          for value in "$ANDROID_KEYSTORE_BASE64" "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD"; do
+            if [ -z "$value" ]; then all_secrets=0; fi
+          done
+          if [ "$any_secret" -eq 1 ] && [ "$all_secrets" -ne 1 ]; then
+            echo "Release signing secrets are incomplete. Supply all four existing Android signing secrets, or remove them to build the installable debug APK only." >&2
+            exit 1
+          fi
+          if [ "$all_secrets" -eq 1 ]; then
+            KEYSTORE="$GITHUB_WORKSPACE/android/app/nova-release.p12"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+            echo "Release signing enabled with the configured stable key."
+          else
+            echo "No release key configured. Building a debug-signed installable APK and an unsigned release APK."
+          fi
+
+      - name: Run JVM tests and build debug/release APKs
+        working-directory: android
+        run: |
+          set -euo pipefail
+          BUILD_LOG="$RUNNER_TEMP/nova-gradle-build.log"
+          set +e
+          ./gradlew --no-daemon --stacktrace --warning-mode all --max-workers=2 \
+            testDebugUnitTest assembleDebug assembleRelease > "$BUILD_LOG" 2>&1
+          BUILD_STATUS=$?
+          set -e
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            tail -n 100 "$BUILD_LOG"
+            DIAGNOSTICS=$(python3 - "$BUILD_LOG" <<'PY'
+          import re, sys
+          lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
+          pattern = re.compile(r"FAILURE:|What went wrong:|error:|fatal error|unresolved reference|cannot find symbol|could not resolve|Could not find|CMake Error|ninja:|BUILD FAILED|Execution failed|Caused by:|Exception:|Task .* FAILED", re.I)
+          hits = [i for i, line in enumerate(lines) if pattern.search(line)]
+          selected = set()
+          for i in hits[-16:]:
+              selected.update(range(max(0, i - 2), min(len(lines), i + 7)))
+          if not selected:
+              selected.update(range(max(0, len(lines) - 100), len(lines)))
+          message = "\\n".join(f"{i + 1}: {lines[i]}" for i in sorted(selected))[:15000]
+          print(message.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A"), end="")
+          PY
+          )
+            echo "::error title=NOVA Android build failure::$DIAGNOSTICS"
+          fi
+          exit "$BUILD_STATUS"
+
+      - name: Verify application identity and native ABI
+        run: |
+          set -euo pipefail
+          DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK=$(find android/app/build/outputs/apk/release -maxdepth 1 -type f -name 'app-release*.apk' -print -quit)
+          test -s "$DEBUG_APK"
+          test -n "$RELEASE_APK" && test -s "$RELEASE_APK"
+          APKANALYZER=$(find "$ANDROID_HOME" -type f -name apkanalyzer -print -quit)
+          if [ -z "$APKANALYZER" ]; then echo "apkanalyzer was not found in the Android SDK." >&2; exit 1; fi
+          APP_ID=$("$APKANALYZER" manifest application-id "$DEBUG_APK")
+          VERSION_NAME=$("$APKANALYZER" manifest version-name "$DEBUG_APK")
+          VERSION_CODE=$("$APKANALYZER" manifest version-code "$DEBUG_APK")
+          echo "Application ID: $APP_ID"
+          echo "Version: $VERSION_NAME ($VERSION_CODE)"
+          test "$APP_ID" = "com.seedzero.ai"
+          test "$VERSION_NAME" = "4.0.0"
+          test "$VERSION_CODE" = "400"
+          unzip -l "$DEBUG_APK" | grep -q 'lib/arm64-v8a/libseedzero.so'
+          PERMISSIONS=$("$APKANALYZER" manifest permissions "$DEBUG_APK")
+          if printf '%s\n' "$PERMISSIONS" | grep -q 'android.permission.INTERNET'; then
+            echo "Unexpected INTERNET permission found in the NOVA manifest." >&2
+            exit 1
+          fi
+          echo "Verified com.seedzero.ai 4.0.0 (400), ARM64 native engine present, and no INTERNET permission."
+
+      - name: Prepare phone-installable artifacts and checksums
+        run: |
+          set -euo pipefail
+          OUT="dist/nova-android"
+          mkdir -p "$OUT"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$OUT/nova-debug.apk"
+          RELEASE_APK=$(find android/app/build/outputs/apk/release -maxdepth 1 -type f -name 'app-release*.apk' -print -quit)
+          if [[ "$RELEASE_APK" == *-unsigned.apk ]]; then
+            cp "$RELEASE_APK" "$OUT/nova-release-unsigned.apk"
+            RELEASE_KIND="unsigned release build (not directly installable)"
+          else
+            cp "$RELEASE_APK" "$OUT/nova-release.apk"
+            RELEASE_KIND="release-signed APK"
+          fi
+          sha256sum "$OUT"/*.apk > "$OUT/SHA256SUMS.txt"
+          cat > "$OUT/BUILD-INFO.txt" <<EOF
+          NOVA / SEED ZERO Android build
+          Application ID: com.seedzero.ai
+          Version: 4.0.0 (versionCode 400)
+          Minimum Android: 9 / API 28
+          Native ABI: arm64-v8a
+          Local inference: pinned llama.cpp; no model is bundled
+          Release artifact: $RELEASE_KIND
+          Debug APK: signed with this workflow run's Android debug key
+          EOF
+          cat "$OUT/BUILD-INFO.txt"
+          cat "$OUT/SHA256SUMS.txt"
+
+      - name: Create source-only ZIP
+        run: bash scripts/create-nova-source-archive.sh dist/nova-android/nova-source.zip
+
+      - name: Upload NOVA APK artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: nova-android-${{ github.run_number }}
+          path: dist/nova-android/
+          if-no-files-found: error
+          retention-days: 30

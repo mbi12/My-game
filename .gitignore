@@ -1,6 +1,7 @@
 # Node and generated web bundle
 node_modules/
 www/
+dist/nova-android/
 
 # Android/Gradle build outputs and local SDK config
 android/.gradle/
