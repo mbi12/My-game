@@ -17,7 +17,7 @@ This runner has no Java installation or Android SDK configured. No Gradle task, 
 
 ## First-build review checklist
 
-The Android CI workflow now downloads the published v1.0.1 APK and blocks artifact upload unless `applicationId`, signing-certificate SHA-256, and increasing version code all match. To repeat the check manually, run `scripts/verify-android-release-identity.sh <candidate.apk> <v1.0.1.apk>` (Android SDK `apkanalyzer` and `apksigner` must be on `PATH`). After a successful native build, also verify the resulting artifact before publishing:
+The Android CI workflow now downloads the published v1.0.1 APK and blocks artifact upload unless `applicationId`, signing-certificate SHA-256, and increasing version code all match. Hyphenated version tags are published as GitHub pre-releases and never marked latest, so the app update checker remains on stable v1.0.1. To repeat the identity check manually, run `scripts/verify-android-release-identity.sh <candidate.apk> <v1.0.1.apk>` (Android SDK `apkanalyzer` and `apksigner` must be on `PATH`). After a successful native build, also verify the resulting artifact before publishing:
 
 1. Install over an existing v1.0.1 installation containing learned examples and notes; confirm the existing `seed_zero_hybrid_v1` data remains readable.
 2. Import a small, known-compatible GGUF model, generate a response, stop generation, unload, remove it, and confirm model-state cleanup.

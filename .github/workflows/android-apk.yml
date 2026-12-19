@@ -140,7 +140,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
+          name: ${{ github.ref_name }}
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
+          body: ${{ contains(github.ref_name, '-') && 'Manual-testing pre-release only. This V3 build has not been validated on a physical Android device.' || '' }}
           files: |
             dist/seed-zero.apk
             dist/update.json
