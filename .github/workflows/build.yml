@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    name: Test and build NOVA 5.0.0-alpha01 (ARM64)
+    name: Test and build NOVA 5.0.0-alpha02 (ARM64)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -247,8 +247,8 @@ jobs:
             echo "Application ID: $APP_ID"
             echo "Version: $VERSION_NAME ($VERSION_CODE)"
             test "$APP_ID" = "com.seedzero.ai"
-            test "$VERSION_NAME" = "5.0.0-alpha01"
-            test "$VERSION_CODE" = "501"
+            test "$VERSION_NAME" = "5.0.0-alpha02"
+            test "$VERSION_CODE" = "502"
             unzip -Z1 "$APK" > "$RUNNER_TEMP/nova-apk-entries.txt"
             for LIB in libseedzero.so libvosk.so libjnidispatch.so; do
               grep -Fxq "lib/arm64-v8a/$LIB" "$RUNNER_TEMP/nova-apk-entries.txt" || { echo "Missing ARM64 native library: $LIB" >&2; exit 1; }
@@ -267,7 +267,7 @@ jobs:
           else
             [[ "$RELEASE_APK" == *-unsigned.apk ]] || { echo "Unexpected release signing state." >&2; exit 1; }
           fi
-          echo "Verified debug and release APKs: com.seedzero.ai 5.0.0-alpha01 (501), ARM64 native engine present, and no INTERNET permission."
+          echo "Verified debug and release APKs: com.seedzero.ai 5.0.0-alpha02 (502), ARM64 native engine present, and no INTERNET permission."
 
       - name: Prepare installable APK artifacts
         run: |
@@ -283,7 +283,7 @@ jobs:
       - name: Upload debug APK
         uses: actions/upload-artifact@v7
         with:
-          name: NOVA-V5.0.0-alpha01-Debug-APK
+          name: NOVA-V5.0.0-alpha02-Debug-APK
           path: dist/debug/
           if-no-files-found: error
           retention-days: 30
@@ -292,7 +292,7 @@ jobs:
         if: env.NOVA_RELEASE_SIGNED == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: NOVA-V5.0.0-alpha01-Release-APK
+          name: NOVA-V5.0.0-alpha02-Release-APK
           path: dist/release/
           if-no-files-found: error
           retention-days: 30
@@ -301,7 +301,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: NOVA-V5.0.0-alpha01-Test-Reports
+          name: NOVA-V5.0.0-alpha02-Test-Reports
           path: |
             android/app/build/reports/tests/
             android/app/build/test-results/

@@ -19,7 +19,11 @@ import kotlinx.coroutines.flow.asStateFlow
     val useSavedContext: Boolean = true,
     val speechEnabled: Boolean = false,
     val speechBackend: String = "auto",
-    val ownerName: String = ""
+    val ownerName: String = "",
+    /** Module 02: gates automatic learning and recall of structured personal facts. */
+    val personalMemoryEnabled: Boolean = true,
+    /** Module 02: privacy switch; blocks both reading and writing personal knowledge. */
+    val memoryPrivateMode: Boolean = false
 ) {
     fun generationConfig(): GenerationConfig = GenerationConfig(
         mode = performanceProfile,
@@ -110,6 +114,8 @@ class AssistantPreferences(context: Context) {
             .putBoolean("speech_enabled", next.speechEnabled)
             .putString("speech_backend", next.speechBackend)
             .putString("owner_name", next.ownerName)
+            .putBoolean("personal_memory_enabled", next.personalMemoryEnabled)
+            .putBoolean("memory_private_mode", next.memoryPrivateMode)
             .apply()
         mutableSettings.value = next
     }
@@ -135,7 +141,9 @@ class AssistantPreferences(context: Context) {
             useSavedContext = preferences.getBoolean("use_saved_context", true),
             speechEnabled = preferences.getBoolean("speech_enabled", false),
             speechBackend = preferences.getString("speech_backend", "auto")?.takeIf { it in SPEECH_BACKENDS } ?: "auto",
-            ownerName = preferences.getString("owner_name", "").orEmpty().take(80)
+            ownerName = preferences.getString("owner_name", "").orEmpty().take(80),
+            personalMemoryEnabled = preferences.getBoolean("personal_memory_enabled", true),
+            memoryPrivateMode = preferences.getBoolean("memory_private_mode", false)
         )
     }
 

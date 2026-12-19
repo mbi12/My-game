@@ -31,7 +31,12 @@ import com.seedzero.ai.commands.MessageRouteContext
 import com.seedzero.ai.commands.MessageRouter
 import com.seedzero.ai.commands.MemoryCommand
 import com.seedzero.ai.commands.TextNormalizer
+import com.seedzero.ai.core.memory.LifelongMemoryEngine
 import com.seedzero.ai.core.memory.MemoryCore
+import com.seedzero.ai.core.memory.PersonalFactImporter
+import com.seedzero.ai.core.memory.PersonalFactStore
+import com.seedzero.ai.core.memory.PersonalImportCandidate
+import com.seedzero.ai.core.memory.StoredPersonalFact
 import com.seedzero.ai.data.ActionRecord
 import com.seedzero.ai.data.AppSettings
 import com.seedzero.ai.data.AssistantPreferences
@@ -136,7 +141,17 @@ data class MainUiState(
     val confirmDeleteDocument: StoredDocument? = null,
     val confirmDeleteConversation: Conversation? = null,
     val searchText: String = "",
-    val searchResults: List<Pair<Conversation, ChatMessage>> = emptyList()
+    val searchResults: List<Pair<Conversation, ChatMessage>> = emptyList(),
+    // NOVA 5.0 Module 02: structured, owner-controlled personal knowledge.
+    val personalFacts: List<StoredPersonalFact> = emptyList(),
+    val personalFactHistory: List<StoredPersonalFact> = emptyList(),
+    val personalFactHistoryLabel: String? = null,
+    val confirmForgetFact: StoredPersonalFact? = null,
+    val confirmClearPersonalFacts: Boolean = false,
+    val personalImportCandidates: List<PersonalImportCandidate> = emptyList(),
+    val personalImportSelected: Set<Long> = emptySet(),
+    val personalImportReview: Boolean = false,
+    val personalImportBusy: Boolean = false
 )
 
 enum class AppScreen { CHAT, HISTORY, MEMORY, DOCUMENTS, FILES, ROUTINES, DEVICE, MODELS, SETTINGS }
@@ -155,6 +170,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val messageRouter = MessageRouter(actionRouter, store)
     private val promptBuilder = PromptBuilder(store)
     private val memoryCore = MemoryCore(store)
+    private val personalFactStore = PersonalFactStore(store)
+    private val personalFactImporter = PersonalFactImporter(store)
+    private val lifelongMemoryEngine = LifelongMemoryEngine(store)
     private val mutableState = MutableStateFlow(MainUiState(settings = preferences.settings.value, executionMode = executionPolicy.mode()))
     val state: StateFlow<MainUiState> = mutableState.asStateFlow()
     @Volatile private var generationJob: Job? = null
@@ -261,6 +279,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             !current.forgetAllConfirmation &&
             current.confirmDeleteMemory == null
 
+    /**
+     * Module 02 routing order: an explicit device command always outranks personal memory, so a
+     * preference statement can never be consumed as automation and vice versa.
+     */
+    private fun isExplicitDeviceCommand(text: String): Boolean = try {
+        actionRouter.prepareDeviceCommand(text) != null ||
+            actionRouter.needsClarification(text) ||
+            actionRouter.prepareRoutine(text) != null
+    } catch (_: Exception) { false }
+
     fun submitMessage(rawText: String) {
         val text = rawText.trim().take(8_000)
         if (text.isBlank()) return
@@ -301,8 +329,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // NOVA 5.0 Module 01: deterministic conversation recall runs ahead of command
                 // routing, knowledge fallbacks and neural inference. Recalled text is answered
                 // directly and is never fed back into the router or executed as a command.
+                // Module 02 routing order: explicit device commands outrank every memory route.
+                val explicitDeviceCommand = isExplicitDeviceCommand(text)
                 val recallStarted = System.nanoTime()
-                val recallResult = if (recallAllowed(initial)) {
+                val recallResult = if (recallAllowed(initial) && !explicitDeviceCommand) {
                     memoryCore.process(
                         conversationId = conversationId,
                         currentMessageId = currentUserMessageId,
@@ -333,6 +363,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 "Memory recall · ${recallMs}ms · ${recallResult.method} · model not invoked."
                             } else {
                                 "Memory recall discarded because the conversation changed."
+                            },
+                            statusMessage = if (persisted) "" else "The conversation changed before this answer could be saved, so it was not shown.",
+                            statusIsError = false
+                        ) }
+                    }
+                    scheduleModelIdleUnload()
+                    return@launch
+                }
+
+                // NOVA 5.0 Module 02: lifelong personal memory. Resolved deterministically,
+                // without a prompt, without the command router and without neural inference.
+                val personalStarted = System.nanoTime()
+                val settingsAtSubmit = initial.settings
+                val personalResult = if (explicitDeviceCommand) null else {
+                    lifelongMemoryEngine.process(
+                        conversationId = conversationId,
+                        currentMessageId = currentUserMessageId,
+                        userText = text,
+                        memoryEnabled = settingsAtSubmit.personalMemoryEnabled,
+                        privateMode = settingsAtSubmit.memoryPrivateMode,
+                        canWrite = {
+                            val live = state.value.settings
+                            live.personalMemoryEnabled && !live.memoryPrivateMode
+                        }
+                    )
+                }
+                if (personalResult != null) {
+                    val personalMs = elapsedMs(personalStarted)
+                    coroutineContext.ensureActive()
+                    val persisted = try {
+                        if (store.listConversations().any { it.id == conversationId }) {
+                            store.addMessage(conversationId, "assistant", personalResult.answer)
+                            true
+                        } else false
+                    } catch (_: Exception) { false }
+                    val messages = if (persisted) {
+                        try { store.messages(conversationId) } catch (_: Exception) { initial.messages }
+                    } else initial.messages
+                    val conversations = try { store.listConversations() } catch (_: Exception) { initial.conversations }
+                    val facts = if (persisted && personalResult.changed) {
+                        try { personalFactStore.latestFacts() } catch (_: Exception) { initial.personalFacts }
+                    } else initial.personalFacts
+                    withContext(Dispatchers.Main) {
+                        mutableState.update { current -> current.copy(
+                            processingMessage = false,
+                            messages = if (persisted) messages else current.messages,
+                            conversations = conversations,
+                            selectedConversationId = if (persisted) conversationId else current.selectedConversationId,
+                            personalFacts = facts,
+                            performanceSummary = if (persisted) {
+                                "Lifelong memory · ${personalMs}ms · ${personalResult.method} · model not invoked."
+                            } else {
+                                "Lifelong memory answer discarded because the conversation changed."
                             },
                             statusMessage = if (persisted) "" else "The conversation changed before this answer could be saved, so it was not shown.",
                             statusIsError = false
@@ -898,8 +981,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun requestForgetAll() { mutableState.update { it.copy(forgetAllConfirmation = true) } }
 
     fun confirmForgetAll() {
-        store.clearMemories()
-        mutableState.update { it.copy(forgetAllConfirmation = false, memories = emptyList(), statusMessage = "All saved memories were removed. Conversations and documents were kept.", statusIsError = false) }
+        mutableState.update { it.copy(forgetAllConfirmation = false) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleared = try { store.clearMemories(); true } catch (_: Exception) { false }
+            val removedFacts = try { personalFactStore.forgetAll() } catch (_: Exception) { 0 }
+            withContext(Dispatchers.Main) {
+                mutableState.update { it.copy(
+                    memories = if (cleared) emptyList() else it.memories,
+                    personalFacts = emptyList(),
+                    statusMessage = buildString {
+                        append(if (cleared) "All saved memories were removed." else "Saved memories could not be cleared.")
+                        if (removedFacts > 0) append(" $removedFacts structured personal facts were also removed.")
+                        append(" Conversations and documents were kept.")
+                    },
+                    statusIsError = !cleared
+                ) }
+            }
+        }
     }
 
     fun cancelForgetAll() {
@@ -912,6 +1010,167 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val item = state.value.confirmDeleteMemory ?: return
         store.deleteMemory(item.id)
         mutableState.update { it.copy(confirmDeleteMemory = null, memories = store.memories(), statusMessage = "Memory deleted.", statusIsError = false) }
+    }
+
+    // ---- NOVA 5.0 Module 02: structured personal knowledge (owner-controlled) ----
+
+    fun setPersonalMemoryEnabled(enabled: Boolean) {
+        preferences.update { it.copy(personalMemoryEnabled = enabled) }
+        setStatus(
+            if (enabled) "Personal memory is on. Supported statements such as “My favorite animal is a Lion” are learned locally."
+            else "Personal memory is off. Personal facts are neither learned nor recalled.",
+            false
+        )
+    }
+
+    fun setMemoryPrivateMode(enabled: Boolean) {
+        preferences.update { it.copy(memoryPrivateMode = enabled) }
+        setStatus(
+            if (enabled) "Private mode is on. Personal knowledge is neither read nor written."
+            else "Private mode is off. Personal knowledge is available again.",
+            false
+        )
+    }
+
+    fun showPersonalFactHistory(fact: StoredPersonalFact) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val history = try { personalFactStore.history(fact.key) } catch (_: Exception) { emptyList() }
+            withContext(Dispatchers.Main) {
+                mutableState.update { it.copy(personalFactHistory = history, personalFactHistoryLabel = fact.label) }
+            }
+        }
+    }
+
+    fun dismissPersonalFactHistory() {
+        mutableState.update { it.copy(personalFactHistory = emptyList(), personalFactHistoryLabel = null) }
+    }
+
+    fun correctPersonalFact(key: String, newValue: String) {
+        val value = newValue.trim().take(100)
+        if (value.isBlank()) { setStatus("Enter a value before saving.", true); return }
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = try { personalFactStore.correctValue(key, value) } catch (_: Exception) { false }
+            val facts = try { personalFactStore.latestFacts() } catch (_: Exception) { emptyList() }
+            withContext(Dispatchers.Main) {
+                mutableState.update { it.copy(
+                    personalFacts = facts,
+                    statusMessage = if (saved) "Personal fact updated. The earlier value is kept in history." else "That value could not be saved. Use a short, clear value such as “a tiger”.",
+                    statusIsError = !saved
+                ) }
+            }
+        }
+    }
+
+    fun requestForgetPersonalFact(fact: StoredPersonalFact) {
+        mutableState.update { it.copy(confirmForgetFact = fact) }
+    }
+
+    fun cancelForgetPersonalFact() {
+        mutableState.update { it.copy(confirmForgetFact = null) }
+    }
+
+    fun confirmForgetPersonalFact() {
+        val fact = state.value.confirmForgetFact ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val removed = try { personalFactStore.forgetFact(fact.key) } catch (_: Exception) { 0 }
+            val facts = try { personalFactStore.latestFacts() } catch (_: Exception) { emptyList() }
+            withContext(Dispatchers.Main) {
+                mutableState.update { it.copy(
+                    confirmForgetFact = null,
+                    personalFacts = facts,
+                    statusMessage = if (removed > 0) "Forgot your ${fact.label} and its $removed stored version(s). Chat messages were not deleted." else "Nothing was removed.",
+                    statusIsError = false
+                ) }
+            }
+        }
+    }
+
+    fun requestClearPersonalFacts() {
+        mutableState.update { it.copy(confirmClearPersonalFacts = true) }
+    }
+
+    fun cancelClearPersonalFacts() {
+        mutableState.update { it.copy(confirmClearPersonalFacts = false) }
+    }
+
+    fun confirmClearPersonalFacts() {
+        mutableState.update { it.copy(confirmClearPersonalFacts = false) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val removed = try { personalFactStore.forgetAll() } catch (_: Exception) { 0 }
+            withContext(Dispatchers.Main) {
+                mutableState.update { it.copy(
+                    personalFacts = emptyList(),
+                    statusMessage = if (removed > 0) "Cleared $removed structured personal facts. Chat messages and saved memories were kept." else "No structured personal facts were stored.",
+                    statusIsError = false
+                ) }
+            }
+        }
+    }
+
+    fun requestPersonalFactImport() {
+        if (state.value.personalImportBusy) return
+        mutableState.update { it.copy(
+            personalImportBusy = true,
+            personalImportReview = false,
+            personalImportCandidates = emptyList(),
+            personalImportSelected = emptySet(),
+            statusMessage = "Scanning your own messages for supported personal statements…",
+            statusIsError = false
+        ) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val candidates = try { personalFactImporter.scanCandidates() } catch (_: Exception) { emptyList() }
+            withContext(Dispatchers.Main) {
+                mutableState.update { it.copy(
+                    personalImportBusy = false,
+                    personalImportCandidates = candidates,
+                    personalImportSelected = candidates.map { candidate -> candidate.messageId }.toSet(),
+                    personalImportReview = candidates.isNotEmpty(),
+                    statusMessage = if (candidates.isEmpty()) "No new personal statements were found in your chats."
+                    else "${candidates.size} candidate personal facts found. Review them before importing.",
+                    statusIsError = false
+                ) }
+            }
+        }
+    }
+
+    fun togglePersonalImportCandidate(messageId: Long) {
+        mutableState.update { current ->
+            val next = current.personalImportSelected.toMutableSet()
+            if (!next.add(messageId)) next.remove(messageId)
+            current.copy(personalImportSelected = next)
+        }
+    }
+
+    fun cancelPersonalFactImport() {
+        mutableState.update { it.copy(
+            personalImportReview = false,
+            personalImportCandidates = emptyList(),
+            personalImportSelected = emptySet(),
+            statusMessage = "Nothing was imported.",
+            statusIsError = false
+        ) }
+    }
+
+    fun confirmPersonalFactImport() {
+        val current = state.value
+        val selected = current.personalImportCandidates.filter { it.messageId in current.personalImportSelected }
+        if (selected.isEmpty()) { setStatus("Select at least one candidate, or cancel the import.", true); return }
+        mutableState.update { it.copy(personalImportReview = false, personalImportBusy = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val counts = try { personalFactImporter.importSelected(selected) } catch (_: Exception) { emptyMap() }
+            val facts = try { personalFactStore.latestFacts() } catch (_: Exception) { emptyList() }
+            val summary = counts.entries.joinToString(", ") { "${it.key.name.lowercase(Locale.ROOT)} ${it.value}" }
+            withContext(Dispatchers.Main) {
+                mutableState.update { it.copy(
+                    personalImportBusy = false,
+                    personalImportCandidates = emptyList(),
+                    personalImportSelected = emptySet(),
+                    personalFacts = facts,
+                    statusMessage = if (summary.isBlank()) "Nothing was imported." else "Imported: $summary. Newer confirmed values were not replaced.",
+                    statusIsError = false
+                ) }
+            }
+        }
     }
 
     fun importModel(uri: Uri) {
@@ -1864,7 +2123,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (id > 0) mutableState.update { it.copy(messages = store.messages(id), conversations = store.listConversations()) }
     }
     private fun refreshConversations() { mutableState.update { it.copy(conversations = store.listConversations()) } }
-    private fun refreshMemories() { mutableState.update { it.copy(memories = store.memories()) } }
+    private fun refreshMemories() { mutableState.update { it.copy(memories = store.memories(), personalFacts = try { personalFactStore.latestFacts() } catch (_: Exception) { it.personalFacts }) } }
     private fun refreshDocuments() { mutableState.update { it.copy(documents = store.documents()) } }
     private fun refreshRoutines() { mutableState.update { it.copy(routines = store.routines().map { routine -> routine.copy(trusted = executionPolicy.isRoutineAuthorized(routine.name, routine.commands)) }) } }
     private fun refreshHistory() { mutableState.update { it.copy(conversations = store.listConversations(), actionHistory = store.actionHistory()) } }
@@ -1876,6 +2135,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             messages = store.messages(conversationId),
             modelInfo = modelManager.info(),
             memories = store.memories(),
+            personalFacts = try { personalFactStore.latestFacts() } catch (_: Exception) { emptyList() },
             documents = store.documents(),
             routines = store.routines().map { routine -> routine.copy(trusted = executionPolicy.isRoutineAuthorized(routine.name, routine.commands)) },
             authorizedFolders = fileAgent.authorizedFolders(),

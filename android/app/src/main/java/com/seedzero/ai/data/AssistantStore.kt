@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.seedzero.ai.commands.TextNormalizer
+import com.seedzero.ai.core.memory.LifelongMemorySchema
 import org.json.JSONArray
 import java.util.Locale
 
@@ -150,6 +151,8 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 created_at INTEGER NOT NULL
             )
         """.trimIndent())
+        // NOVA 5.0 Module 02: additive structured personal knowledge table and indexes.
+        LifelongMemorySchema.create(db)
         val now = System.currentTimeMillis()
         db.insertOrThrow("conversations", null, ContentValues().apply {
             put("title", "New conversation")
@@ -162,6 +165,11 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         // Additive schema changes only. Never drop learned or personal data.
         if (oldVersion < 2) {
             db.execSQL("ALTER TABLE messages ADD COLUMN prompt_context TEXT NOT NULL DEFAULT ''")
+        }
+        // Module 02 migration is additive only: existing conversations, memories,
+        // documents, routines and action history are never dropped.
+        if (oldVersion < 3) {
+            LifelongMemorySchema.create(db)
         }
     }
 
@@ -588,7 +596,7 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
 
     companion object {
         private const val DATABASE_NAME = "nova-local.db"
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 3
         const val MAX_DOCUMENT_CHARS = 250_000
         const val MAX_DOCUMENT_COUNT = 100
         const val MAX_TOTAL_DOCUMENT_CHARS = 10_000_000

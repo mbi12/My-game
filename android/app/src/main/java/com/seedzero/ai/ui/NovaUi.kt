@@ -324,7 +324,7 @@ fun NovaApp(
             AlertDialog(
                 onDismissRequest = viewModel::cancelForgetAll,
                 title = { Text("Delete every saved memory?") },
-                text = { Text("This removes saved memories only. Conversations and imported documents will remain.", color = Muted) },
+                text = { Text("This removes saved memories and every structured personal fact, including their history. Conversations and imported documents will remain.", color = Muted) },
                 confirmButton = { Button(onClick = viewModel::confirmForgetAll, colors = ButtonDefaults.buttonColors(containerColor = Danger)) { Text("Delete memories") } },
                 dismissButton = { TextButton(onClick = viewModel::cancelForgetAll) { Text("Keep them") } },
                 containerColor = PanelRaised
@@ -369,7 +369,7 @@ fun NovaApp(
             AlertDialog(
                 onDismissRequest = { clearHistoryConfirm = false },
                 title = { Text("Clear conversation history?") },
-                text = { Text("This cannot be undone. Saved memories and documents remain.", color = Muted) },
+                text = { Text("This cannot be undone. Saved memories and documents remain. Personal facts learned from this chat keep their values, but their copied source text is removed — forget them in Memory if you want them gone.", color = Muted) },
                 confirmButton = { Button(onClick = { clearHistoryConfirm = false; viewModel.clearConversationHistory() }, colors = ButtonDefaults.buttonColors(containerColor = Danger)) { Text("Clear history") } },
                 dismissButton = { TextButton(onClick = { clearHistoryConfirm = false }) { Text("Cancel") } },
                 containerColor = PanelRaised
@@ -784,14 +784,77 @@ private fun MemoryScreen(state: MainUiState, viewModel: MainViewModel) {
     var addDialog by remember { mutableStateOf(false) }
     var memoryDraft by rememberSaveable { mutableStateOf("") }
     var category by rememberSaveable { mutableStateOf("personal") }
+    var correctingKey by remember { mutableStateOf<String?>(null) }
+    var correctingLabel by remember { mutableStateOf("") }
+    var correctingDraft by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PageHeading("Memory", "Recent saved entries · stored locally")
+        PageHeading("Memory", "Personal knowledge and saved entries · stored locally")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { addDialog = true }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Add, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("Add memory") }
-            OutlinedButton(onClick = viewModel::requestForgetAll, enabled = state.memories.isNotEmpty()) { Text("Clear all") }
+            OutlinedButton(onClick = viewModel::requestForgetAll, enabled = state.memories.isNotEmpty() || state.personalFacts.isNotEmpty()) { Text("Clear all") }
         }
-        Text("NOVA never silently saves personal details. Use “remember …” in chat and confirm, or add one here.", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item { Text("Personal knowledge", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+            item {
+                SettingsSwitch(
+                    title = "Personal memory",
+                    detail = "Learn supported statements such as “My favorite animal is a Lion” and recall them in any conversation without a language model.",
+                    checked = state.settings.personalMemoryEnabled,
+                    onChecked = viewModel::setPersonalMemoryEnabled
+                )
+            }
+            item {
+                SettingsSwitch(
+                    title = "Private mode",
+                    detail = "Personal knowledge is neither read nor written while private mode is on. Stored facts remain until you clear them.",
+                    checked = state.settings.memoryPrivateMode,
+                    onChecked = viewModel::setMemoryPrivateMode
+                )
+            }
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = viewModel::requestPersonalFactImport, enabled = !state.personalImportBusy, modifier = Modifier.weight(1f)) {
+                        if (state.personalImportBusy) CircularProgressIndicator(Modifier.size(14.dp), color = Mint, strokeWidth = 2.dp)
+                        else Text("Import from chats")
+                    }
+                    OutlinedButton(onClick = viewModel::requestClearPersonalFacts, enabled = state.personalFacts.isNotEmpty(), modifier = Modifier.weight(1f)) { Text("Clear facts") }
+                }
+            }
+            item {
+                Text(
+                    "Structured knowledge is stored separately from chat messages. Deleting a source message removes its copied text automatically; the value itself stays until you forget it here.",
+                    color = Muted, fontSize = 11.sp, lineHeight = 16.sp
+                )
+            }
+            if (state.personalFacts.isEmpty()) {
+                item { EmptyCard("No personal facts yet", "Say “My favorite animal is a Lion” in chat while personal memory is on.") }
+            }
+            items(state.personalFacts, key = { "fact-${it.key}" }) { fact ->
+                Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(17.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(fact.label.replaceFirstChar { it.uppercase() }, color = Mint, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                        SelectionContainer { Text(fact.value, fontSize = 15.sp) }
+                        Text(
+                            "Source: ${if (fact.sourceType == "USER_EDIT") "You (edited)" else "You"} · Learned: ${formatDate(fact.createdAt)}",
+                            color = Muted, fontSize = 10.sp
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = { viewModel.showPersonalFactHistory(fact) }) { Text("History", fontSize = 11.sp) }
+                            TextButton(onClick = {
+                                correctingKey = fact.key
+                                correctingLabel = fact.label
+                                correctingDraft = fact.value
+                            }) { Text("Correct", fontSize = 11.sp) }
+                            TextButton(onClick = { viewModel.requestForgetPersonalFact(fact) }) { Text("Forget", fontSize = 11.sp, color = Danger) }
+                        }
+                    }
+                }
+            }
+            item {
+                Spacer(Modifier.height(2.dp))
+                Text("Saved memory entries", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            }
+            item { Text("NOVA never silently saves personal details here. Use “remember …” in chat and confirm, or add one here.", color = Muted, fontSize = 12.sp, lineHeight = 17.sp) }
             if (state.memories.isEmpty()) item { EmptyCard("No saved memories", "Personal facts and corrections appear here only after you confirm them.") }
             items(state.memories, key = { "memory-${it.id}" }) { memory ->
                 Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(17.dp)) {
@@ -830,7 +893,94 @@ private fun MemoryScreen(state: MainUiState, viewModel: MainViewModel) {
             containerColor = PanelRaised
         )
     }
+    val activeCorrectionKey = correctingKey
+    if (activeCorrectionKey != null) {
+        AlertDialog(
+            onDismissRequest = { correctingKey = null },
+            title = { Text("Correct your $correctingLabel") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                    Text("The earlier value stays in history. Your chat messages are not edited.", color = Muted, fontSize = 12.sp)
+                    OutlinedTextField(value = correctingDraft, onValueChange = { correctingDraft = it.take(100) }, label = { Text("New value") }, singleLine = true)
+                }
+            },
+            confirmButton = {
+                Button(onClick = { viewModel.correctPersonalFact(activeCorrectionKey, correctingDraft); correctingKey = null }, enabled = correctingDraft.isNotBlank()) { Text("Save as user edit") }
+            },
+            dismissButton = { TextButton(onClick = { correctingKey = null }) { Text("Cancel") } },
+            containerColor = PanelRaised
+        )
+    }
+    if (state.personalFactHistoryLabel != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissPersonalFactHistory,
+            title = { Text("History · ${state.personalFactHistoryLabel}") },
+            text = {
+                Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (state.personalFactHistory.isEmpty()) Text("No stored versions.", color = Muted, fontSize = 12.sp)
+                    state.personalFactHistory.forEach { entry ->
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(entry.value, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            Text("${entry.sourceType.replace('_', ' ').lowercase(Locale.ROOT)} · ${formatDate(entry.createdAt)}", color = Muted, fontSize = 10.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = viewModel::dismissPersonalFactHistory) { Text("Close") } },
+            containerColor = PanelRaised
+        )
+    }
+    state.confirmForgetFact?.let { fact ->
+        AlertDialog(
+            onDismissRequest = viewModel::cancelForgetPersonalFact,
+            title = { Text("Forget your ${fact.label}?") },
+            text = { Text("This deletes every stored version of this personal fact. Your chat messages are stored separately and are not deleted.", color = Muted) },
+            confirmButton = { Button(onClick = viewModel::confirmForgetPersonalFact, colors = ButtonDefaults.buttonColors(containerColor = Danger)) { Text("Forget fact") } },
+            dismissButton = { TextButton(onClick = viewModel::cancelForgetPersonalFact) { Text("Cancel") } },
+            containerColor = PanelRaised
+        )
+    }
+    if (state.confirmClearPersonalFacts) {
+        AlertDialog(
+            onDismissRequest = viewModel::cancelClearPersonalFacts,
+            title = { Text("Clear personal knowledge?") },
+            text = { Text("This removes every structured personal fact, including its history. Conversations, chat messages and saved memory entries are kept.", color = Muted) },
+            confirmButton = { Button(onClick = viewModel::confirmClearPersonalFacts, colors = ButtonDefaults.buttonColors(containerColor = Danger)) { Text("Clear facts") } },
+            dismissButton = { TextButton(onClick = viewModel::cancelClearPersonalFacts) { Text("Cancel") } },
+            containerColor = PanelRaised
+        )
+    }
+    if (state.personalImportReview) {
+        AlertDialog(
+            onDismissRequest = viewModel::cancelPersonalFactImport,
+            title = { Text("Import personal facts") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Only supported statements from your own messages are listed. Nothing is saved until you confirm, and an older value never replaces a newer confirmed one.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                    Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        state.personalImportCandidates.forEach { candidate ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = candidate.messageId in state.personalImportSelected,
+                                    onCheckedChange = { viewModel.togglePersonalImportCandidate(candidate.messageId) }
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(candidate.label.replaceFirstChar { it.uppercase() }, color = Mint, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    Text(candidate.value, fontSize = 13.sp)
+                                    Text(formatDate(candidate.createdAt), color = Muted, fontSize = 9.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { Button(onClick = viewModel::confirmPersonalFactImport, enabled = state.personalImportSelected.isNotEmpty()) { Text("Import selected") } },
+            dismissButton = { TextButton(onClick = viewModel::cancelPersonalFactImport) { Text("Cancel") } },
+            containerColor = PanelRaised
+        )
+    }
 }
+
 
 @Composable
 private fun DocumentScreen(state: MainUiState, viewModel: MainViewModel, onPickDocument: () -> Unit, onPickLegacy: () -> Unit) {

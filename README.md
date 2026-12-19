@@ -5,7 +5,7 @@ NOVA is a native, offline-first Android assistant. Its Android UI is Kotlin + Je
 | Setting | Value |
 | --- | --- |
 | Android application ID | `com.seedzero.ai` |
-| Version | `5.0.0-alpha01` · version code `501` |
+| Version | `5.0.0-alpha02` · version code `502` |
 | Minimum Android | API 28 / Android 9 |
 | Native ABI | `arm64-v8a` |
 | Language model | Import a compatible Qwen2.5 GGUF after installation; no model is downloaded or committed |
