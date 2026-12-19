@@ -86,7 +86,16 @@ jobs:
             exit 1
           fi
           cd android
-          ./gradlew --no-daemon --max-workers=2 assembleRelease
+          BUILD_LOG="$RUNNER_TEMP/seed-zero-gradle-build.log"
+          set +e
+          ./gradlew --stacktrace --no-daemon --max-workers=2 assembleRelease > "$BUILD_LOG" 2>&1
+          BUILD_STATUS=$?
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            tail -n 60 "$BUILD_LOG"
+            DIAGNOSTICS=$(tail -n 60 "$BUILD_LOG" | python3 -c 'import sys; s=sys.stdin.read(); print(s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"), end="")')
+            echo "::error title=Gradle build failure details::$DIAGNOSTICS"
+          fi
+          exit "$BUILD_STATUS"
 
       - name: Prepare APK and update manifest
         env:
