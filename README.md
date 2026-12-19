@@ -15,7 +15,7 @@ This is a separate Android identity from the predecessor `com.seedzero.app`. And
 
 ## Phone-only GitHub build
 
-The repository includes [`.github/workflows/build.yml`](.github/workflows/build.yml). Its workflow builds and tests the native Android project, verifies the APK identity and ARM64 library, and uploads a source-only ZIP plus APK artifacts. No computer, Termux, root, GMS, or model download is required to use that workflow. **No successful NOVA build is claimed until a completed workflow run is shown in GitHub Actions.**
+The repository includes [`.github/workflows/build.yml`](.github/workflows/build.yml). Its workflow builds and tests the native Android project, verifies the APK identity and ARM64 library, and uploads a source-only ZIP plus APK artifacts. No computer, Termux, root, GMS, or model download is required to use that workflow. The first successful NOVA CI build is [run 50458562630](https://github.com/mbi12/My-game/actions/runs/50458562630) for commit `bb342d5`; it passed the JVM tests, debug/release compilation, manifest/ABI checks and source ZIP step. This is not a physical-device inference test.
 
 Follow the detailed [phone-only build, install, test and update guide](docs/NOVA-BUILD.md). In short:
 
