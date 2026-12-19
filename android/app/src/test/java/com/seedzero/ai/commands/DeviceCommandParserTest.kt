@@ -40,4 +40,47 @@ class DeviceCommandParserTest {
         assertNull(DeviceCommandParser.parse("Turn on Bluetooth"))
         assertNull(DeviceCommandParser.parse("Could you maybe launch something?"))
     }
+
+    @Test
+    fun flashlightAliasesAndNaturalPhrasingRouteToNativeAction() {
+        val on = listOf(
+            "Turn on flash", "Flash on", "Turn on flashlight", "Turn on the flashlight",
+            "Turn on torch", "Torch on", "Enable flashlight", "Switch on flashlight",
+            "Can you turn on my flashlight", "Nova turn on flash", "Please turn the flashlight on",
+            "Hey Nova, could you turn on the torch for me? Thanks"
+        )
+        on.forEach { assertEquals(it, DeviceAction.Flashlight(true), DeviceCommandParser.parse(it)) }
+
+        val off = listOf(
+            "Turn off flash", "Flash off", "Turn off flashlight", "Turn off the flashlight",
+            "Turn off torch", "Torch off", "Disable flashlight", "Switch off flashlight",
+            "Please turn the flashlight off"
+        )
+        off.forEach { assertEquals(it, DeviceAction.Flashlight(false), DeviceCommandParser.parse(it)) }
+    }
+
+    @Test
+    fun negativeAndHypotheticalLightRequestsNeverExecute() {
+        assertNull(DeviceCommandParser.parse("Don't turn on the flashlight"))
+        assertNull(DeviceCommandParser.parse("Do not turn on flash"))
+        assertNull(DeviceCommandParser.parse("What happens if I turn on the flashlight?"))
+        assertNull(DeviceCommandParser.parse("What if I switch off the torch?"))
+        assertNull(DeviceCommandParser.parse("Should I turn on flash?"))
+        assertNull(DeviceCommandParser.parse("Can I turn on the flashlight?"))
+        assertNull(DeviceCommandParser.parse("Maybe turn on the flashlight"))
+        assertEquals(false, DeviceCommandParser.needsClarification("Can I turn on the flashlight?"))
+        assertEquals(false, DeviceCommandParser.needsClarification("Maybe turn on the flashlight"))
+        assertEquals(true, DeviceCommandParser.needsClarification("Turn flashlight"))
+        assertEquals(false, DeviceCommandParser.needsClarification("What happens if I turn on flash?"))
+    }
+
+    @Test
+    fun multiActionAndMediaCommandsAreParsedDeterministically() {
+        assertEquals(
+            listOf(DeviceAction.Flashlight(true), DeviceAction.Volume(40)),
+            DeviceCommandParser.parseSequence("Turn on flash and set media volume to 40%")
+        )
+        assertEquals(DeviceAction.MediaPlayback(false), DeviceCommandParser.parse("Pause music"))
+        assertEquals(DeviceAction.MediaPlayback(true), DeviceCommandParser.parse("Resume playback"))
+    }
 }

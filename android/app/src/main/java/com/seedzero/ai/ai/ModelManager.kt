@@ -16,7 +16,8 @@ import kotlinx.coroutines.sync.Mutex
     val bytes: Long = 0,
     val imported: Boolean = false,
     val loaded: Boolean = false,
-    val engineAvailable: Boolean = LlamaEngine.available
+    val engineAvailable: Boolean = LlamaEngine.available,
+    val metadataName: String = ""
 ) {
     val sizeLabel: String get() = ModelManager.formatBytes(bytes)
 }
@@ -36,8 +37,11 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
     init {
         // Recover the original model if the process died between its rename and the staged-file rename.
         if (!modelFile.exists() && previousFile.exists() && previousFile.renameTo(modelFile)) {
-            prefs.edit().putString("name", prefs.getString("previous_name", "Previously installed model"))
-                .remove("previous_name").putBoolean("pending_validation", false).apply()
+            prefs.edit()
+                .putString("name", prefs.getString("previous_name", "Previously installed model"))
+                .putString("metadata_name", prefs.getString("previous_metadata", ""))
+                .remove("previous_name").remove("previous_metadata")
+                .putBoolean("pending_validation", false).apply()
         }
         // A partial staging copy is never considered a model after process restart.
         if (stagingFile.exists()) stagingFile.delete()
@@ -48,7 +52,8 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
         bytes = if (modelFile.isFile) modelFile.length() else 0L,
         imported = modelFile.isFile && modelFile.length() >= 8,
         loaded = engine.isLoaded,
-        engineAvailable = LlamaEngine.available
+        engineAvailable = LlamaEngine.available,
+        metadataName = prefs.getString("metadata_name", "").orEmpty()
     )
 
     fun modelPath(): String = modelFile.absolutePath
@@ -121,7 +126,10 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
                 currentJob?.ensureActive()
 
                 if (modelFile.exists()) {
-                    prefs.edit().putString("previous_name", previousName).apply()
+                    prefs.edit()
+                        .putString("previous_name", previousName)
+                        .putString("previous_metadata", prefs.getString("metadata_name", ""))
+                        .apply()
                     if (!modelFile.renameTo(previousFile)) {
                         throw IllegalStateException("Could not safely preserve the previous model. Nothing was replaced.")
                     }
@@ -132,7 +140,7 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
                     throw IllegalStateException("Could not finish installing the copied model.")
                 }
                 newModelInstalled = true
-                prefs.edit().putString("name", displayName).putBoolean("pending_validation", true).apply()
+                prefs.edit().putString("name", displayName).remove("metadata_name").putBoolean("pending_validation", true).apply()
                 committed = true
                 return info()
             } catch (error: Exception) {
@@ -140,8 +148,11 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
                 if (!committed) {
                     if (newModelInstalled) modelFile.delete()
                     if (previousMoved && previousFile.exists() && !modelFile.exists() && previousFile.renameTo(modelFile)) {
-                        prefs.edit().putString("name", previousName ?: modelFile.name)
-                            .remove("previous_name").putBoolean("pending_validation", false).apply()
+                        prefs.edit()
+                            .putString("name", previousName ?: modelFile.name)
+                            .putString("metadata_name", prefs.getString("previous_metadata", ""))
+                            .remove("previous_name").remove("previous_metadata")
+                            .putBoolean("pending_validation", false).apply()
                     } else if (!previousMoved && newModelInstalled) {
                         prefs.edit().remove("name").remove("previous_name").putBoolean("pending_validation", false).apply()
                     }
@@ -171,7 +182,11 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
             val result = engine.load(modelFile.absolutePath)
             if (result.loaded) {
                 if (previousFile.exists()) previousFile.delete()
-                prefs.edit().remove("previous_name").putBoolean("pending_validation", false).apply()
+                val metadata = engine.modelMetadataName.take(160)
+                prefs.edit()
+                    .putString("metadata_name", metadata)
+                    .remove("previous_name").remove("previous_metadata")
+                    .putBoolean("pending_validation", false).apply()
                 return result
             }
             return restorePreviousOrReturn(result)
@@ -187,8 +202,16 @@ class ModelManager(context: Context, private val engine: LlamaEngine) {
             return original.copy(error = (original.error ?: "Model validation failed.") + " The previous model could not be restored automatically.")
         }
         val previousName = prefs.getString("previous_name", "Previously installed model")
-        prefs.edit().putString("name", previousName).remove("previous_name").putBoolean("pending_validation", false).apply()
+        val previousMetadata = prefs.getString("previous_metadata", "").orEmpty()
+        prefs.edit()
+            .putString("name", previousName)
+            .putString("metadata_name", previousMetadata)
+            .remove("previous_name").remove("previous_metadata")
+            .putBoolean("pending_validation", false).apply()
         val restored = engine.load(modelFile.absolutePath)
+        if (restored.loaded && engine.modelMetadataName.isNotBlank()) {
+            prefs.edit().putString("metadata_name", engine.modelMetadataName.take(160)).apply()
+        }
         val detail = if (restored.loaded) " The previous working model was restored." else " The previous model file was restored; free memory and tap Load again."
         return ModelLoadResult(restored.loaded, original.durationMs + restored.durationMs, (original.error ?: "Model validation failed.") + detail)
     }

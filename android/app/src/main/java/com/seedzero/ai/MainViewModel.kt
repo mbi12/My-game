@@ -5,17 +5,25 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.seedzero.ai.ai.BenchmarkReport
+import com.seedzero.ai.ai.BenchmarkResult
+import com.seedzero.ai.ai.ChatTurn
 import com.seedzero.ai.ai.LlamaEngine
 import com.seedzero.ai.ai.ModelManager
 import com.seedzero.ai.ai.ModelImportProgress
+import com.seedzero.ai.ai.NativeGenerationMetrics
 import com.seedzero.ai.ai.PromptBuilder
 import com.seedzero.ai.commands.ActionExecution
 import com.seedzero.ai.commands.ActionPlan
 import com.seedzero.ai.commands.ActionRouter
 import com.seedzero.ai.commands.DeviceController
-import com.seedzero.ai.commands.DeviceInfoRouter
 import com.seedzero.ai.commands.DeviceSnapshot
 import com.seedzero.ai.commands.LaunchCandidate
+import com.seedzero.ai.commands.MessageRoute
+import com.seedzero.ai.commands.MessageRouteContext
+import com.seedzero.ai.commands.MessageRouter
+import com.seedzero.ai.commands.MemoryCommand
+import com.seedzero.ai.commands.TextNormalizer
 import com.seedzero.ai.data.ActionRecord
 import com.seedzero.ai.data.AppSettings
 import com.seedzero.ai.data.AssistantPreferences
@@ -32,11 +40,13 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,6 +63,11 @@ import kotlinx.coroutines.withContext
     val modelInfo: com.seedzero.ai.ai.ModelInfo = com.seedzero.ai.ai.ModelInfo(),
     val settings: AppSettings = AppSettings(),
     val generating: Boolean = false,
+    val processingMessage: Boolean = false,
+    val benchmarking: Boolean = false,
+    val benchmarkResults: List<BenchmarkResult> = emptyList(),
+    val benchmarkRecommendation: Int? = null,
+    val lastModelLoadMs: Long = 0,
     val streamingText: String = "",
     val statusMessage: String = "",
     val statusIsError: Boolean = false,
@@ -94,13 +109,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val modelManager = ModelManager(application, engine)
     private val device = DeviceController(application)
     private val actionRouter = ActionRouter(device, store)
+    private val messageRouter = MessageRouter(actionRouter, store)
     private val promptBuilder = PromptBuilder(store)
     private val mutableState = MutableStateFlow(MainUiState(settings = preferences.settings.value))
     val state: StateFlow<MainUiState> = mutableState.asStateFlow()
     @Volatile private var generationJob: Job? = null
+    @Volatile private var messageProcessingJob: Job? = null
     @Volatile private var modelImportJob: Job? = null
     @Volatile private var documentImportJob: Job? = null
     @Volatile private var memoryUnloadJob: Job? = null
+    @Volatile private var modelIdleUnloadJob: Job? = null
+    private val submissionInFlight = AtomicBoolean(false)
     private var confirmedMemory: String? = null
 
     init {
@@ -151,19 +170,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun newConversation() {
         if (state.value.generating) { stopGeneration(); return }
+        if (state.value.processingMessage) { setStatus("Wait for the current message to finish routing before switching conversations.", false); return }
         if (!prepareForConversationSwitch()) return
         val id = store.newConversation()
-        mutableState.update { it.copy(screen = AppScreen.CHAT, selectedConversationId = id, messages = emptyList(), streamingText = "", statusMessage = "") }
+        clearConversationCache()
+        mutableState.update { it.copy(screen = AppScreen.CHAT, selectedConversationId = id, messages = emptyList(), streamingText = "", statusMessage = "", performanceSummary = "") }
         refreshConversations()
     }
 
     fun selectConversation(id: Long) {
         if (state.value.generating) { stopGeneration(); return }
+        if (state.value.processingMessage) { setStatus("Wait for the current message to finish routing before switching conversations.", false); return }
         if (!prepareForConversationSwitch()) return
         val conversation = store.listConversations().firstOrNull { it.id == id } ?: return
-        mutableState.update { it.copy(screen = AppScreen.CHAT, selectedConversationId = id, messages = store.messages(id), streamingText = "", statusMessage = "") }
+        clearConversationCache()
+        mutableState.update { it.copy(screen = AppScreen.CHAT, selectedConversationId = id, messages = store.messages(id), streamingText = "", statusMessage = "", performanceSummary = "") }
         refreshConversations()
         renameDefaultConversation(conversation)
+    }
+
+    private fun clearConversationCache() {
+        if (!engine.isLoaded || engine.isGenerating) return
+        viewModelScope.launch(Dispatchers.IO) { try { engine.clearConversationCache() } catch (_: Exception) { } }
     }
 
     private fun renameDefaultConversation(conversation: Conversation) {
@@ -176,69 +204,273 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun submitMessage(rawText: String) {
         val text = rawText.trim().take(8_000)
         if (text.isBlank()) return
-        val currentState = state.value
-        if (currentState.generating) {
-            setStatus("NOVA is still responding. Stop generation before sending another message.", error = false)
-            return
-        }
-        if (currentState.actionBusy || currentState.importingModel || currentState.modelMaintenanceBusy || currentState.actionPlan != null) {
-            setStatus("Wait for the model operation or pending device action to finish before sending another message.", error = false)
-            return
-        }
-        val conversationId = currentState.selectedConversationId.takeIf { it > 0 } ?: store.ensureConversation()
-        mutableState.update { it.copy(screen = AppScreen.CHAT, selectedConversationId = conversationId, statusMessage = "", statusIsError = false) }
-        try {
-            store.addMessage(conversationId, "user", text)
-        } catch (error: Exception) {
-            setStatus("Could not save this message locally: ${error.message ?: "storage error"}", true)
-            return
-        }
-        refreshChat()
+        val initial = state.value
 
-        if (handleMemoryRequest(conversationId, text)) return
-
-        val snapshot = device.snapshot()
-        DeviceInfoRouter.answer(text, snapshot)?.let { answer ->
-            saveAssistantReply(conversationId, answer)
+        // An emergency stop is handled before ordinary busy-state guards and never reaches inference.
+        if (TextNormalizer.isEmergencyStop(text) && (initial.generating || initial.processingMessage || initial.benchmarking)) {
+            stopGeneration()
+            return
+        }
+        if (initial.generating) {
+            setStatus("NOVA is still responding. Stop generation before sending another message.", false)
+            return
+        }
+        if (initial.processingMessage || !submissionInFlight.compareAndSet(false, true)) {
+            setStatus("This message is already being processed.", false)
+            return
+        }
+        if (initial.actionBusy || initial.importingModel || initial.modelMaintenanceBusy || initial.benchmarking) {
+            submissionInFlight.set(false)
+            setStatus("Wait for the current Android or model operation to finish before sending another message.", false)
             return
         }
 
-        actionRouter.prepare(text)?.let { plan ->
-            mutableState.update { it.copy(actionPlan = plan, actionRequest = text, actionBusy = false, actionPermission = null, actionSettings = null, actionAuthorizationStarted = false, actionChoices = emptyList(), routineNextIndex = 0) }
-            return
+        modelIdleUnloadJob?.cancel()
+        val conversationId = initial.selectedConversationId.takeIf { it > 0 } ?: store.ensureConversation()
+        val requestStarted = System.nanoTime()
+        mutableState.update {
+            it.copy(screen = AppScreen.CHAT, selectedConversationId = conversationId, processingMessage = true,
+                statusMessage = "", statusIsError = false, performanceSummary = "")
         }
 
-        if (!LlamaEngine.available) {
-            saveAssistantReply(conversationId, "The native llama.cpp engine is unavailable in this APK. No simulated reply was generated.")
-            return
-        }
-        if (!modelManager.hasModel()) {
-            saveAssistantReply(conversationId, "Import a compatible Qwen2.5 GGUF model in Models before asking NOVA to generate a reply. Your message is saved locally.")
-            return
-        }
+        messageProcessingJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val currentUserMessageId = store.addMessage(conversationId, "user", text)
+                val snapshot = device.snapshot()
+                val lastAssistant = initial.messages.lastOrNull { it.role == "assistant" }?.content
+                val route = messageRouter.route(
+                    text,
+                    MessageRouteContext(
+                        deviceSnapshot = snapshot,
+                        settings = initial.settings,
+                        modelMetadataName = modelManager.info().metadataName.takeIf { it.isNotBlank() },
+                        lastAssistantReply = lastAssistant,
+                        hasPendingDeviceConfirmation = initial.actionPlan != null,
+                        hasPendingMemoryConfirmation = initial.memoryConfirmation != null,
+                        hasPendingForgetAllConfirmation = initial.forgetAllConfirmation,
+                        hasPendingDeleteMemoryConfirmation = initial.confirmDeleteMemory != null
+                    )
+                )
 
-        generate(conversationId, text, snapshot)
+                var localReply: String? = null
+                when (route) {
+                    is MessageRoute.LocalReply -> localReply = route.text
+                    is MessageRoute.MemoryRequest -> when (val command = route.command) {
+                        is MemoryCommand.Remember -> confirmedMemory = command.content
+                        MemoryCommand.ForgetAll -> Unit
+                        is MemoryCommand.ForgetOne -> Unit
+                        is MemoryCommand.AmbiguousForget -> Unit
+                        is MemoryCommand.NotFound -> localReply = "I couldn't find a saved memory matching “${command.query.take(120)}”. No memory was deleted."
+                    }
+                    else -> Unit
+                }
+                if (route is MessageRoute.ModelFallback) {
+                    localReply = when {
+                        !LlamaEngine.available -> "The native llama.cpp engine is unavailable in this APK. Your message is saved locally; no simulated or cloud reply was generated."
+                        !modelManager.hasModel() -> "Import a compatible GGUF model in Models before asking NOVA to generate a reply. This message and your local memories remain saved."
+                        else -> null
+                    }
+                }
+                if (localReply != null) store.addMessage(conversationId, "assistant", localReply)
+
+                val messages = store.messages(conversationId)
+                val conversations = store.listConversations()
+                val routingMs = elapsedMs(requestStarted)
+                val shouldGenerate = route is MessageRoute.ModelFallback && localReply == null
+                withContext(Dispatchers.Main) {
+                    mutableState.update { current -> current.copy(
+                        processingMessage = false,
+                        messages = messages,
+                        conversations = conversations,
+                        selectedConversationId = conversationId,
+                        deviceSnapshot = snapshot,
+                        performanceSummary = when (route) {
+                            is MessageRoute.DeviceAction -> "Device command routed locally in ${routingMs}ms · model not invoked."
+                            is MessageRoute.ModelFallback -> if (shouldGenerate) "Preparing local inference…" else "Offline fallback · ${routingMs}ms · model not invoked."
+                            else -> "Offline response · ${routingMs}ms · model not invoked."
+                        },
+                        statusMessage = "",
+                        statusIsError = false
+                    ) }
+                    when (route) {
+                        is MessageRoute.DeviceAction -> mutableState.update { it.copy(
+                            actionPlan = route.plan,
+                            actionRequest = text,
+                            actionBusy = false,
+                            actionPermission = null,
+                            actionSettings = null,
+                            actionAuthorizationStarted = false,
+                            actionChoices = emptyList(),
+                            routineNextIndex = 0
+                        ) }
+                        is MessageRoute.ResolveDeviceConfirmation -> if (route.confirm) confirmDeviceAction() else cancelDeviceAction()
+                        is MessageRoute.ResolveMemoryConfirmation -> if (route.confirm) confirmRemember() else cancelRemember()
+                        is MessageRoute.ResolveForgetAllConfirmation -> if (route.confirm) confirmForgetAll() else cancelForgetAll()
+                        is MessageRoute.ResolveDeleteMemoryConfirmation -> if (route.confirm) confirmDeleteMemory() else cancelDeleteMemory()
+                        is MessageRoute.MemoryRequest -> when (val command = route.command) {
+                            is MemoryCommand.Remember -> mutableState.update { it.copy(memoryConfirmation = command.content) }
+                            MemoryCommand.ForgetAll -> mutableState.update { it.copy(forgetAllConfirmation = true) }
+                            is MemoryCommand.ForgetOne -> mutableState.update { it.copy(confirmDeleteMemory = command.memory) }
+                            is MemoryCommand.AmbiguousForget -> mutableState.update { it.copy(
+                                screen = AppScreen.MEMORY,
+                                statusMessage = "Several memories may match. Choose the exact entry to delete.",
+                                statusIsError = false,
+                                memories = store.memories()
+                            ) }
+                            is MemoryCommand.NotFound -> Unit
+                        }
+                        MessageRoute.EmergencyStop -> setStatus("There is no active generation to stop.", false)
+                        else -> Unit
+                    }
+                    if (shouldGenerate) generate(conversationId, text, snapshot, requestStarted, currentUserMessageId)
+                }
+                if (!shouldGenerate) scheduleModelIdleUnload()
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    mutableState.update { current -> current.copy(
+                        processingMessage = false,
+                        messages = try { store.messages(conversationId) } catch (_: Exception) { current.messages },
+                        statusMessage = "Current message processing was cancelled.",
+                        statusIsError = false
+                    ) }
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) {
+                    val message = error.message ?: "NOVA could not process this message locally."
+                    mutableState.update { it.copy(
+                        processingMessage = false,
+                        statusMessage = message,
+                        statusIsError = true,
+                        messages = try { store.messages(conversationId) } catch (_: Exception) { it.messages }
+                    ) }
+                }
+            } finally {
+                messageProcessingJob = null
+                submissionInFlight.set(false)
+                if (state.value.processingMessage) mutableState.update { it.copy(processingMessage = false) }
+            }
+        }
     }
 
-    private fun generate(conversationId: Long, userText: String, snapshot: DeviceSnapshot) {
+    private fun generate(conversationId: Long, userText: String, snapshot: DeviceSnapshot, requestStarted: Long, currentUserMessageId: Long) {
         val appSettings = state.value.settings
         val config = appSettings.generationConfig()
         engine.beginGenerationRequest()
-        mutableState.update { it.copy(generating = true, streamingText = "", performanceSummary = "", statusMessage = "") }
+        modelIdleUnloadJob?.cancel()
+        mutableState.update { it.copy(processingMessage = false, generating = true, streamingText = "", performanceSummary = "", statusMessage = "") }
         generationJob = viewModelScope.launch(Dispatchers.IO) {
+            var loadMs = 0L
+            var promptBuildMs = 0L
+            var fitCheckMs = 0L
+            var clippedInput = false
             try {
-                val turns = promptBuilder.build(conversationId, userText, config.contextTokens, appSettings.useSavedContext, snapshot)
                 val loaded = modelManager.load()
+                loadMs = loaded.durationMs
                 if (!loaded.loaded && !engine.isStopRequested) throw IllegalStateException(loaded.error ?: "Model could not be loaded.")
-                val result = engine.generate(modelManager.modelPath(), turns, config) { delta ->
-                    mutableState.update { current -> current.copy(streamingText = current.streamingText + delta) }
+                if (engine.isStopRequested) throw CancellationException("Generation stopped before prompt construction.")
+
+                val buildStarted = System.nanoTime()
+                var modelInput = userText
+                var builtPrompt = promptBuilder.build(
+                    conversationId, userText, config.contextTokens, appSettings.useSavedContext, snapshot,
+                    config.conversationTurns, appSettings.ownerName, modelManager.info().metadataName,
+                    currentTextOverride = modelInput, fastResponseMode = config.fastResponseMode,
+                    currentMessageId = currentUserMessageId
+                )
+                var turns = builtPrompt.turns
+                var promptContext = builtPrompt.localContext
+                promptBuildMs += elapsedMs(buildStarted)
+
+                val fitStarted = System.nanoTime()
+                var promptTokens = engine.countPromptTokens(turns)
+                val promptBudget = config.contextTokens - config.maxTokens
+                while (promptTokens > promptBudget) {
+                    if (engine.isStopRequested) throw CancellationException("Generation stopped while fitting the prompt.")
+                    if (trimOldestHistory(turns)) {
+                        promptTokens = engine.countPromptTokens(turns)
+                        continue
+                    }
+                    val contextIndex = turns.lastIndex - 1
+                    if (contextIndex > 0 && turns[contextIndex].role == "system") {
+                        turns.removeAt(contextIndex)
+                        if (contextIndex == turns.lastIndex) promptContext = ""
+                        promptTokens = engine.countPromptTokens(turns)
+                        continue
+                    }
+                    if (modelInput.length > 1) {
+                        modelInput = modelInput.take((modelInput.length / 2).coerceAtLeast(1))
+                        clippedInput = true
+                        val rebuildStarted = System.nanoTime()
+                        builtPrompt = promptBuilder.build(
+                            conversationId, userText, config.contextTokens, appSettings.useSavedContext, snapshot,
+                            historyTurns = 0, ownerName = appSettings.ownerName,
+                            modelMetadataName = modelManager.info().metadataName,
+                            currentTextOverride = modelInput, fastResponseMode = config.fastResponseMode,
+                            currentMessageId = currentUserMessageId
+                        )
+                        turns = builtPrompt.turns
+                        promptContext = builtPrompt.localContext
+                        promptBuildMs += elapsedMs(rebuildStarted)
+                        promptTokens = engine.countPromptTokens(turns)
+                        continue
+                    }
+                    throw IllegalStateException("The fixed NOVA prompt alone does not fit this model's configured token budget.")
                 }
+                fitCheckMs = elapsedMs(fitStarted)
+                if (promptTokens + config.maxTokens > config.contextTokens) {
+                    throw IllegalStateException("Prompt exceeded the configured context after token-based trimming. Reduce the reply limit or shorten the request.")
+                }
+                if (!store.setPromptContext(currentUserMessageId, promptContext, builtPrompt.contextRevision)) {
+                    // A memory/document/message mutation raced with retrieval. Do not feed that
+                    // now-stale context (including older per-message context) to this request.
+                    val fallbackBuildStarted = System.nanoTime()
+                    builtPrompt = promptBuilder.build(
+                        conversationId, userText, config.contextTokens, memoryEnabled = false, deviceSnapshot = snapshot,
+                        historyTurns = 0, ownerName = appSettings.ownerName,
+                        modelMetadataName = modelManager.info().metadataName,
+                        currentTextOverride = modelInput, fastResponseMode = config.fastResponseMode,
+                        currentMessageId = currentUserMessageId
+                    )
+                    promptBuildMs += elapsedMs(fallbackBuildStarted)
+                    turns = builtPrompt.turns
+                    promptContext = ""
+                    val fallbackFitStarted = System.nanoTime()
+                    promptTokens = engine.countPromptTokens(turns)
+                    fitCheckMs += elapsedMs(fallbackFitStarted)
+                    if (promptTokens + config.maxTokens > config.contextTokens) {
+                        throw IllegalStateException("The request no longer fits after saved context changed. Shorten it or reduce the reply limit and try again.")
+                    }
+                }
+
+                val pending = StringBuilder()
+                var lastUiFlush = 0L
+                fun flushStreaming(force: Boolean = false) {
+                    val chunk = synchronized(pending) {
+                        if (pending.isEmpty() || (!force && System.nanoTime() - lastUiFlush < 40_000_000L)) ""
+                        else pending.toString().also { pending.setLength(0) }
+                    }
+                    if (chunk.isNotEmpty()) {
+                        lastUiFlush = System.nanoTime()
+                        mutableState.update { current ->
+                            if (current.selectedConversationId == conversationId && current.generating) {
+                                current.copy(streamingText = current.streamingText + chunk)
+                            } else current
+                        }
+                    }
+                }
+                val result = engine.generate(modelManager.modelPath(), conversationId, turns, config) { delta ->
+                    synchronized(pending) { pending.append(delta) }
+                    flushStreaming()
+                }
+                flushStreaming(force = true)
                 val reply = result.text
+                if (reply.isNotBlank()) store.addMessage(conversationId, "assistant", reply)
+                val completionSnapshot = try { device.snapshot() } catch (_: Exception) { snapshot }
+                val summary = buildPerformanceSummary(
+                    loadMs, promptBuildMs, fitCheckMs, result.metrics, elapsedMs(requestStarted), completionSnapshot, clippedInput
+                )
                 withContext(Dispatchers.Main) {
-                    if (reply.isNotBlank()) store.addMessage(conversationId, "assistant", reply)
-                    val summary = if (result.tokens > 0) {
-                        "${result.tokens} tokens · ${"%.1f".format(Locale.ROOT, result.tokensPerSecond)} tok/s including prompt processing · ${result.durationMs / 1_000.0}s"
-                    } else ""
                     mutableState.update { current -> current.copy(
                         generating = false,
                         streamingText = "",
@@ -247,20 +479,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             result.stopped && reply.isNotBlank() -> "Generation stopped. The partial reply was saved."
                             result.stopped -> "Generation stopped."
                             loaded.error != null -> loaded.error
+                            clippedInput -> "The request was shortened to fit the model's actual token budget."
                             else -> ""
                         },
                         statusIsError = false,
                         modelInfo = modelManager.info(),
+                        deviceSnapshot = completionSnapshot,
+                        lastModelLoadMs = loadMs,
                         messages = store.messages(conversationId),
                         conversations = store.listConversations(),
                         selectedConversationId = conversationId
                     ) }
                 }
+                scheduleModelIdleUnload()
             } catch (cancelled: CancellationException) {
                 withContext(Dispatchers.Main) {
-                    mutableState.update { it.copy(generating = false, streamingText = "", statusMessage = "Generation cancelled.", statusIsError = false) }
+                    mutableState.update { it.copy(generating = false, streamingText = "", statusMessage = "Generation stopped before a reply was produced.", statusIsError = false) }
                 }
-                throw cancelled
+                scheduleModelIdleUnload()
+                if (!engine.isStopRequested) throw cancelled
             } catch (error: Exception) {
                 val stoppedBeforeInference = engine.isStopRequested
                 if (stoppedBeforeInference) engine.finishCancelledRequest()
@@ -273,32 +510,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         mutableState.update { it.copy(generating = false, streamingText = "", statusMessage = message, statusIsError = true, messages = store.messages(conversationId)) }
                     }
                 }
+                scheduleModelIdleUnload()
             } finally {
                 generationJob = null
             }
         }
     }
 
+    private fun trimOldestHistory(turns: MutableList<ChatTurn>): Boolean {
+        if (turns.size <= 2) return false
+        val currentIndex = turns.lastIndex
+        val contextIndex = if (currentIndex > 1 && turns[currentIndex - 1].role == "system") currentIndex - 1 else currentIndex
+        if (contextIndex <= 1) return false
+        val first = turns.removeAt(1)
+        if (first.role == "user" && turns.size > 2 && turns[1].role == "assistant") turns.removeAt(1)
+        return true
+    }
+
+    private fun buildPerformanceSummary(
+        modelLoadMs: Long,
+        promptBuildMs: Long,
+        fitCheckMs: Long,
+        metrics: NativeGenerationMetrics,
+        totalResponseMs: Long,
+        snapshot: DeviceSnapshot,
+        clippedInput: Boolean
+    ): String {
+        val processedTokens = (metrics.promptTokens - metrics.reusedPrefixTokens).coerceAtLeast(0)
+        val promptRate = if (metrics.promptProcessingMs > 0) processedTokens * 1_000.0 / metrics.promptProcessingMs else 0.0
+        val batteryTemperature = snapshot.batteryTemperatureC?.let { "${"%.1f".format(Locale.ROOT, it)}°C" } ?: "unavailable"
+        return buildString {
+            append("Model load ").append(modelLoadMs).append("ms · prompt build ").append(promptBuildMs).append("ms · token fit ").append(fitCheckMs).append("ms · ")
+            append(metrics.promptTokens).append(" prompt tokens · context init ").append(metrics.contextCreationMs).append("ms · format ").append(metrics.promptFormattingMs)
+            append("ms · tokenize ").append(metrics.promptTokenizationMs).append("ms · prefill ").append(metrics.promptProcessingMs).append("ms")
+            if (processedTokens > 0) append(" (").append("%.1f".format(Locale.ROOT, promptRate)).append(" new tok/s)")
+            append(" · TTFT ").append(metrics.timeToFirstTokenMs).append("ms · generation ").append(metrics.generatedTokens).append(" tokens / ")
+            append(metrics.generationMs).append("ms (").append("%.2f".format(Locale.ROOT, metrics.generationTokensPerSecond)).append(" tok/s)")
+            append(" · total ").append(totalResponseMs).append("ms · KV prefix reused ").append(metrics.reusedPrefixTokens).append(" tokens")
+            append(" · free RAM ").append(formatBytes(snapshot.availableRamBytes)).append(" · app PSS ").append(formatBytes(snapshot.appPssBytes))
+            append(" · battery temp ").append(batteryTemperature).append(" · thermal ").append(snapshot.thermalStatus)
+            if (clippedInput) append(" · request clipped to token budget")
+        }
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 0) return "unavailable"
+        if (bytes < 1_024) return "$bytes B"
+        val units = arrayOf("KB", "MB", "GB", "TB")
+        var value = bytes.toDouble()
+        var unit = -1
+        while (value >= 1_024 && unit < units.lastIndex) { value /= 1_024; unit++ }
+        return "%.1f %s".format(Locale.ROOT, value, units[unit])
+    }
+
+    private fun elapsedMs(startedNanos: Long): Long = ((System.nanoTime() - startedNanos) / 1_000_000L).coerceAtLeast(1L)
+
     fun stopGeneration() {
-        if (!state.value.generating) return
+        val current = state.value
+        if (!current.generating && !current.processingMessage && !current.benchmarking) return
+        if (current.processingMessage && !current.generating && !current.benchmarking) {
+            messageProcessingJob?.cancel(CancellationException("Message processing stopped by the user."))
+        }
         engine.stop()
-        setStatus("Stopping local generation…", false)
+        setStatus(when {
+            current.benchmarking -> "Stopping the on-device benchmark…"
+            current.processingMessage && !current.generating -> "Stopping message processing…"
+            else -> "Stopping local generation…"
+        }, false)
     }
 
     fun onHostBackgrounded() {
-        if (state.value.generating) stopGeneration()
+        if (state.value.generating || state.value.processingMessage || state.value.benchmarking) stopGeneration()
     }
 
     fun onMemoryPressure(level: Int) {
         if (memoryUnloadJob?.isActive == true) return
-        if (state.value.generating) engine.stop()
+        if (state.value.generating || state.value.processingMessage || state.value.benchmarking) stopGeneration()
+        modelIdleUnloadJob?.cancel()
         val message = when {
-            level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ->
-                "NOVA is no longer visible. It stopped inference and unloaded any model in RAM; the model file and conversations remain stored."
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ->
-                "Android requested memory for background apps. NOVA stopped inference and unloaded any model in RAM; the model file and conversations remain stored."
+                "Android requested memory for background apps. NOVA stopped inference and unloaded its model from RAM; the private model file and conversations remain stored."
             else ->
-                "Android reported critical memory pressure. NOVA stopped inference and unloaded any model in RAM; the model file and conversations remain stored."
+                "Android reported low or critical memory pressure. NOVA stopped inference and unloaded its model from RAM; the private model file and conversations remain stored."
         }
         mutableState.update { it.copy(modelMaintenanceBusy = true) }
         memoryUnloadJob = viewModelScope.launch(Dispatchers.IO) {
@@ -428,43 +721,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun handleMemoryRequest(conversationId: Long, text: String): Boolean {
-        val normalized = text.trim()
-        val forgetAll = Regex("(?i)^(?:please\\s+)?(?:forget|delete|clear)\\s+(?:all\\s+)?(?:my\\s+)?memories(?:\\s+and\\s+facts)?[.!?]?$")
-        if (forgetAll.matches(normalized)) {
-            mutableState.update { it.copy(forgetAllConfirmation = true) }
-            return true
-        }
-        val forget = Regex("(?i)^(?:please\\s+)?forget\\s+(?:that\\s+)?(.{3,300})$").matchEntire(normalized)
-        if (forget != null) {
-            val needle = forget.groupValues[1].trim().trimEnd('.', '!', '?')
-            val matches = store.memories().filter {
-                it.content.equals(needle, ignoreCase = true) ||
-                    (needle.length >= 15 && it.content.contains(needle, ignoreCase = true))
-            }.take(5)
-            when (matches.size) {
-                1 -> {
-                    mutableState.update { it.copy(confirmDeleteMemory = matches.single()) }
-                    return true
-                }
-                in 2..5 -> {
-                    mutableState.update { it.copy(screen = AppScreen.MEMORY, statusMessage = "Several memories may match. Choose the exact entry to delete.", statusIsError = false, memories = store.memories()) }
-                    return true
-                }
-            }
-        }
-        val remember = Regex("(?i)^(?:please\\s+)?remember\\s+(?:that\\s+)?(.{3,1000})$").matchEntire(normalized)
-        if (remember != null) {
-            val content = remember.groupValues[1].trim().trimEnd('.', '!', '?')
-            if (content.isNotBlank()) {
-                confirmedMemory = content
-                mutableState.update { it.copy(memoryConfirmation = content) }
-                return true
-            }
-        }
-        return false
-    }
-
     fun confirmRemember() {
         val text = confirmedMemory ?: return
         try {
@@ -509,7 +765,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importModel(uri: Uri) {
-        if (state.value.importingModel || state.value.generating || state.value.actionBusy || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
+        if (state.value.importingModel || state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
         mutableState.update { it.copy(importingModel = true, importProgress = ModelImportProgress(0, 0), statusMessage = "", statusIsError = false) }
         modelImportJob = viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -535,7 +791,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadModel() {
-        if (state.value.generating || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null || !modelManager.hasModel()) return
+        if (state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null || !modelManager.hasModel()) return
+        engine.beginGenerationRequest()
+        modelIdleUnloadJob?.cancel()
         mutableState.update { it.copy(actionBusy = true, statusMessage = "Loading model into RAM…", statusIsError = false) }
         viewModelScope.launch(Dispatchers.IO) {
             val result = try { modelManager.load() } catch (error: Exception) {
@@ -543,15 +801,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             withContext(Dispatchers.Main) {
                 val message = result.error ?: if (result.loaded) {
-                    "Model loaded in ${result.durationMs / 1_000.0}s. The first prompt may take longer."
+                    "Model loaded in ${result.durationMs}ms. The model will stay warm until the inactivity timeout."
                 } else "Model load failed."
-                mutableState.update { it.copy(actionBusy = false, modelInfo = modelManager.info(), statusMessage = message, statusIsError = !result.loaded) }
+                mutableState.update { it.copy(actionBusy = false, modelInfo = modelManager.info(), lastModelLoadMs = result.durationMs, statusMessage = message, statusIsError = !result.loaded) }
             }
+            if (result.loaded) scheduleModelIdleUnload()
         }
     }
 
     fun unloadModel() {
-        if (state.value.generating || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
+        if (state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
+        modelIdleUnloadJob?.cancel()
         mutableState.update { it.copy(actionBusy = true, statusMessage = "Unloading model…", statusIsError = false) }
         viewModelScope.launch(Dispatchers.IO) {
             val result = try { modelManager.unload() to false } catch (error: Exception) { (error.message ?: "Could not unload model.") to true }
@@ -560,7 +820,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteModel() {
-        if (state.value.generating || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
+        if (state.value.generating || state.value.processingMessage || state.value.benchmarking || state.value.actionBusy || state.value.importingModel || state.value.modelMaintenanceBusy || state.value.actionPlan != null) return
+        modelIdleUnloadJob?.cancel()
         mutableState.update { it.copy(actionBusy = true) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -572,7 +833,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateSettings(transform: (AppSettings) -> AppSettings) { preferences.update(transform) }
+    fun selectPerformanceProfile(profile: String) {
+        updateSettings { current -> AppSettings.forProfile(profile, current) }
+    }
+
+    fun useRecommendedThreads() {
+        val threads = state.value.benchmarkRecommendation ?: return
+        updateSettings { it.copy(performanceProfile = "custom", cpuThreads = threads) }
+    }
+
+    fun benchmarkModel() {
+        val current = state.value
+        if (current.generating || current.processingMessage || current.benchmarking || current.actionBusy || current.importingModel || current.modelMaintenanceBusy || current.actionPlan != null || !modelManager.hasModel()) return
+        engine.beginGenerationRequest()
+        modelIdleUnloadJob?.cancel()
+        mutableState.update { it.copy(benchmarking = true, benchmarkResults = emptyList(), benchmarkRecommendation = null, statusMessage = "Loading the model if needed, then measuring 2, 3 and 4 CPU threads…", statusIsError = false) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val load = try { modelManager.load() } catch (error: Exception) {
+                com.seedzero.ai.ai.ModelLoadResult(false, 0, error.message ?: "Model loading failed.")
+            }
+            val report: BenchmarkReport? = if (load.loaded) {
+                try { engine.benchmark() } catch (error: Exception) {
+                    BenchmarkReport(emptyList(), null, false, error.message ?: "Benchmark failed.")
+                }
+            } else null
+            withContext(Dispatchers.Main) {
+                val message = when {
+                    !load.loaded -> load.error ?: "Model could not be loaded for benchmarking."
+                    report?.completed == true -> "Benchmark completed on this device using two fixed-prompt trials per thread count. Results are measurements, not guarantees."
+                    else -> report?.message ?: "Benchmark did not complete."
+                }
+                mutableState.update { it.copy(
+                    benchmarking = false,
+                    benchmarkResults = report?.results.orEmpty(),
+                    benchmarkRecommendation = report?.recommendedThreads,
+                    modelInfo = modelManager.info(),
+                    lastModelLoadMs = load.durationMs,
+                    statusMessage = message,
+                    statusIsError = !load.loaded || report?.results.isNullOrEmpty()
+                ) }
+            }
+            if (load.loaded) scheduleModelIdleUnload()
+        }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val previous = preferences.settings.value
+        preferences.update(transform)
+        val next = preferences.settings.value
+        mutableState.update { it.copy(settings = next) }
+        if (previous.useSavedContext != next.useSavedContext) store.clearPromptContexts()
+        if (modelManager.info().loaded) scheduleModelIdleUnload()
+    }
+
+    private fun scheduleModelIdleUnload() {
+        modelIdleUnloadJob?.cancel()
+        val timeout = state.value.settings.modelInactivityTimeoutSeconds
+        if (timeout <= 0 || state.value.modelMaintenanceBusy || !modelManager.info().loaded) return
+        modelIdleUnloadJob = viewModelScope.launch {
+            delay(timeout * 1_000L)
+            val current = state.value
+            if (current.generating || current.processingMessage || current.benchmarking || current.actionBusy || current.importingModel || current.modelMaintenanceBusy) {
+                scheduleModelIdleUnload()
+                return@launch
+            }
+            mutableState.update { it.copy(modelMaintenanceBusy = true) }
+            val message = withContext(Dispatchers.IO) {
+                try {
+                    modelManager.unload()
+                    "Model unloaded from RAM after ${timeout}s of inactivity. The model file and local data are unchanged." to false
+                } catch (error: Exception) {
+                    "NOVA could not unload the inactive model: ${error.message ?: "unknown error"}" to true
+                }
+            }
+            mutableState.update { it.copy(modelMaintenanceBusy = false, modelInfo = modelManager.info(), statusMessage = message.first, statusIsError = message.second) }
+            modelIdleUnloadJob = null
+        }
+    }
 
     fun importTextDocument(uri: Uri) {
         if (state.value.importingDocument) return
@@ -691,11 +1028,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteConversation(conversation: Conversation) {
         if (state.value.generating) { stopGeneration(); return }
+        if (state.value.processingMessage) { setStatus("Wait for message routing to finish before deleting a conversation.", false); return }
         mutableState.update { it.copy(confirmDeleteConversation = conversation) }
     }
     fun cancelDeleteConversation() { mutableState.update { it.copy(confirmDeleteConversation = null) } }
     fun confirmDeleteConversation() {
         if (state.value.generating) { stopGeneration(); return }
+        if (state.value.processingMessage) { setStatus("Wait for message routing to finish before deleting a conversation.", false); return }
         if (!prepareForConversationSwitch()) return
         val conversation = state.value.confirmDeleteConversation ?: return
         store.deleteConversation(conversation.id)
@@ -705,6 +1044,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearConversationHistory() {
         if (state.value.generating) { stopGeneration(); return }
+        if (state.value.processingMessage) { setStatus("Wait for message routing to finish before clearing conversation history.", false); return }
         if (!prepareForConversationSwitch()) return
         store.clearConversationHistory()
         val next = store.listConversations().first()
@@ -763,13 +1103,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             actionHistory = store.actionHistory(),
             deviceSnapshot = device.snapshot()
         ) }
-    }
-
-    private fun saveAssistantReply(conversationId: Long, reply: String) {
-        try {
-            store.addMessage(conversationId, "assistant", reply)
-            mutableState.update { it.copy(messages = store.messages(conversationId), conversations = store.listConversations(), statusMessage = "", statusIsError = false) }
-        } catch (error: Exception) { setStatus(error.message ?: "Could not save the reply locally.", true) }
     }
 
     private fun setStatus(message: String, error: Boolean) { mutableState.update { it.copy(statusMessage = message, statusIsError = error) } }

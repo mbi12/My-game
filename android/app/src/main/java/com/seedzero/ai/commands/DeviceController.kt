@@ -22,10 +22,13 @@ import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
  data class DeviceSnapshot(
     val batteryPercent: Int?,
@@ -105,23 +108,78 @@ class DeviceController(private val context: Context) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             return DeviceResult.NeedsPermission(Manifest.permission.CAMERA, "Camera permission is used only to operate the torch.")
         }
-        return try {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return DeviceResult.Failure("Flashlight control requires Android 6 or newer.")
-            val id = camera.cameraIdList.firstOrNull { cameraId ->
-                camera.getCameraCharacteristics(cameraId).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
-                    camera.getCameraCharacteristics(cameraId).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-            } ?: camera.cameraIdList.firstOrNull { cameraId ->
-                camera.getCameraCharacteristics(cameraId).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            } ?: return DeviceResult.Failure("This device does not have an available camera flashlight.")
-            camera.setTorchMode(id, enabled)
-            DeviceResult.Success(if (enabled) "Flashlight turned on." else "Flashlight turned off.")
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return DeviceResult.Failure("Flashlight control requires Android 6 or newer.")
+
+        val cameraId = try {
+            camera.cameraIdList.firstOrNull { id ->
+                val characteristics = camera.getCameraCharacteristics(id)
+                characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                    characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: camera.cameraIdList.firstOrNull { id ->
+                camera.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return DeviceResult.Failure("The flashlight is currently unavailable: no camera with an available flash was found.")
         } catch (_: CameraAccessException) {
-            DeviceResult.Failure("Android could not access the flashlight. Close any app currently using the camera and try again.")
+            return DeviceResult.Failure("Android could not inspect the camera flash. Close any app using the camera and try again.")
+        } catch (_: SecurityException) {
+            return DeviceResult.Failure("Android did not grant camera access for the flashlight.")
+        }
+
+        val changed = CountDownLatch(1)
+        val reportedState = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
+        val unavailable = java.util.concurrent.atomic.AtomicBoolean(false)
+        val callback = object : CameraManager.TorchCallback() {
+            override fun onTorchModeChanged(id: String, torchEnabled: Boolean) {
+                if (id == cameraId && torchEnabled == enabled) {
+                    reportedState.set(torchEnabled)
+                    changed.countDown()
+                }
+            }
+
+            override fun onTorchModeUnavailable(id: String) {
+                if (id == cameraId) {
+                    unavailable.set(true)
+                    changed.countDown()
+                }
+            }
+        }
+
+        return try {
+            camera.registerTorchCallback(ContextCompat.getMainExecutor(context), callback)
+            camera.setTorchMode(cameraId, enabled)
+            val confirmed = changed.await(1_200, TimeUnit.MILLISECONDS)
+            when {
+                unavailable.get() -> DeviceResult.Failure("The flashlight is currently unavailable because Android or another camera client is using it.")
+                confirmed && reportedState.get() == enabled -> DeviceResult.Success(if (enabled) "Flashlight turned on." else "Flashlight turned off.")
+                else -> DeviceResult.Failure("Android accepted the flashlight request, but did not confirm its state. Check the torch before relying on it.")
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            DeviceResult.Failure("Flashlight control was interrupted before Android confirmed the torch state.")
+        } catch (error: CameraAccessException) {
+            val detail = when (error.reason) {
+                CameraAccessException.CAMERA_IN_USE, CameraAccessException.MAX_CAMERAS_IN_USE -> "Another app is using the camera. Close it and try again."
+                CameraAccessException.CAMERA_DISCONNECTED -> "The camera was disconnected before the flashlight could be changed."
+                else -> "Android could not access the flashlight."
+            }
+            DeviceResult.Failure(detail)
         } catch (_: SecurityException) {
             DeviceResult.Failure("Android did not grant camera access for the flashlight.")
         } catch (error: Exception) {
             DeviceResult.Failure(error.message ?: "Flashlight control failed.")
+        } finally {
+            try { camera.unregisterTorchCallback(callback) } catch (_: Exception) { }
         }
+    }
+
+    fun setMediaPlayback(playing: Boolean): DeviceResult = try {
+        val code = if (playing) KeyEvent.KEYCODE_MEDIA_PLAY else KeyEvent.KEYCODE_MEDIA_PAUSE
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        DeviceResult.Success("Android media ${if (playing) "play" else "pause"} command sent. An active player may ignore it.")
+    } catch (_: SecurityException) {
+        DeviceResult.Failure("Android denied the media playback command.")
+    } catch (error: Exception) {
+        DeviceResult.Failure(error.message ?: "Android could not send a media playback command.")
     }
 
     fun setVolume(percent: Int): DeviceResult {

@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    name: Test and build NOVA 4.0.0 (ARM64)
+    name: Test and build NOVA 4.1.0 (ARM64)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -105,6 +105,65 @@ jobs:
           fi
           exit "$BUILD_STATUS"
 
+      - name: Verify optimized llama.cpp and ggml compiler commands
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import re
+          import shlex
+          from pathlib import Path
+
+          root = Path("android/app/.cxx")
+          databases = list(root.rglob("compile_commands.json"))
+          if not databases:
+              raise SystemExit("CMake did not export compile_commands.json; native flags cannot be verified.")
+          by_variant = {
+              "debug": {"llama.cpp": [], "ggml": []},
+              "release": {"llama.cpp": [], "ggml": []},
+          }
+          for database in databases:
+              parts = {part.lower() for part in database.parts}
+              variant = "debug" if "debug" in parts else "release" if parts & {"release", "relwithdebinfo"} else None
+              if variant is None:
+                  continue
+              try:
+                  entries = json.loads(database.read_text(encoding="utf-8"))
+              except (OSError, json.JSONDecodeError):
+                  continue
+              for entry in entries:
+                  source = str(Path(entry.get("file", "")))
+                  command = entry.get("command", "") + " " + " ".join(entry.get("arguments", []))
+                  if "/llama.cpp/src/" in source and "/ggml/" not in source:
+                      by_variant[variant]["llama.cpp"].append((source, command))
+                  if "/ggml/src/ggml-cpu/" in source:
+                      by_variant[variant]["ggml"].append((source, command))
+
+          for variant, groups in by_variant.items():
+              tokenized = {}
+              for group_name, commands in groups.items():
+                  if not commands:
+                      raise SystemExit(f"No {group_name} compile commands were found for the {variant} APK variant.")
+                  parsed = []
+                  for source, command in commands:
+                      try:
+                          tokens = shlex.split(command)
+                      except ValueError as error:
+                          raise SystemExit(f"Could not parse compiler command for {source}: {error}")
+                      optimization_flags = [token for token in tokens if re.fullmatch(r"-O(?:[0-3]|s|z|g|fast)", token)]
+                      parsed.append((source, command, tokens, optimization_flags))
+                  tokenized[group_name] = parsed
+                  unoptimized = [(source, command, flags) for source, command, tokens, flags in parsed
+                                 if "-DNDEBUG" not in tokens or not flags or flags[-1] != "-O3"]
+                  if unoptimized:
+                      source, command, flags = unoptimized[0]
+                      raise SystemExit(f"{len(unoptimized)} {group_name} commands in {variant} are not Release -O3 -DNDEBUG; example {source}: flags={flags}; command={command}")
+                  print(f"{variant} {group_name}: all {len(parsed)} compile commands end in -O3 and define -DNDEBUG.")
+              if not any("-march=armv8-a" in tokens for _, _, tokens, _ in tokenized["ggml"]):
+                  raise SystemExit(f"The {variant} ggml commands lack the safe -march=armv8-a baseline.")
+          print("Verified every llama.cpp and ggml command separately for debug and release APK variants, with the safe ARMv8-A target.")
+          PY
+
       - name: Verify application identity and native ABI
         run: |
           set -euo pipefail
@@ -114,21 +173,25 @@ jobs:
           test -n "$RELEASE_APK" && test -s "$RELEASE_APK"
           APKANALYZER=$(find "$ANDROID_HOME" -type f -name apkanalyzer -print -quit)
           if [ -z "$APKANALYZER" ]; then echo "apkanalyzer was not found in the Android SDK." >&2; exit 1; fi
-          APP_ID=$("$APKANALYZER" manifest application-id "$DEBUG_APK")
-          VERSION_NAME=$("$APKANALYZER" manifest version-name "$DEBUG_APK")
-          VERSION_CODE=$("$APKANALYZER" manifest version-code "$DEBUG_APK")
-          echo "Application ID: $APP_ID"
-          echo "Version: $VERSION_NAME ($VERSION_CODE)"
-          test "$APP_ID" = "com.seedzero.ai"
-          test "$VERSION_NAME" = "4.0.0"
-          test "$VERSION_CODE" = "400"
-          unzip -l "$DEBUG_APK" | grep -q 'lib/arm64-v8a/libseedzero.so'
-          PERMISSIONS=$("$APKANALYZER" manifest permissions "$DEBUG_APK")
-          if printf '%s\n' "$PERMISSIONS" | grep -q 'android.permission.INTERNET'; then
-            echo "Unexpected INTERNET permission found in the NOVA manifest." >&2
-            exit 1
-          fi
-          echo "Verified com.seedzero.ai 4.0.0 (400), ARM64 native engine present, and no INTERNET permission."
+          for APK in "$DEBUG_APK" "$RELEASE_APK"; do
+            APP_ID=$("$APKANALYZER" manifest application-id "$APK")
+            VERSION_NAME=$("$APKANALYZER" manifest version-name "$APK")
+            VERSION_CODE=$("$APKANALYZER" manifest version-code "$APK")
+            echo "APK: $APK"
+            echo "Application ID: $APP_ID"
+            echo "Version: $VERSION_NAME ($VERSION_CODE)"
+            test "$APP_ID" = "com.seedzero.ai"
+            test "$VERSION_NAME" = "4.1.0"
+            test "$VERSION_CODE" = "401"
+            unzip -Z1 "$APK" > "$RUNNER_TEMP/nova-apk-entries.txt"
+            grep -Fxq 'lib/arm64-v8a/libseedzero.so' "$RUNNER_TEMP/nova-apk-entries.txt"
+            PERMISSIONS=$("$APKANALYZER" manifest permissions "$APK")
+            if [[ "$PERMISSIONS" == *android.permission.INTERNET* ]]; then
+              echo "Unexpected INTERNET permission found in $APK." >&2
+              exit 1
+            fi
+          done
+          echo "Verified debug and release APKs: com.seedzero.ai 4.1.0 (401), ARM64 native engine present, and no INTERNET permission."
 
       - name: Prepare phone-installable artifacts and checksums
         run: |
@@ -148,7 +211,7 @@ jobs:
           cat > "$OUT/BUILD-INFO.txt" <<EOF
           NOVA / SEED ZERO Android build
           Application ID: com.seedzero.ai
-          Version: 4.0.0 (versionCode 400)
+          Version: 4.1.0 (versionCode 401)
           Minimum Android: 9 / API 28
           Native ABI: arm64-v8a
           Local inference: pinned llama.cpp; no model is bundled

@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.seedzero.ai.commands.TextNormalizer
 import org.json.JSONArray
 import java.util.Locale
 
@@ -20,7 +21,8 @@ data class ChatMessage(
     val role: String,
     val content: String,
     val createdAt: Long,
-    val feedback: Int = 0
+    val feedback: Int = 0,
+    val promptContext: String = ""
 )
 
 data class MemoryRecord(
@@ -60,6 +62,8 @@ data class ActionRecord(
 
 /** Small on-device SQLite store. The model file is intentionally stored elsewhere. */
 class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
+    @Volatile private var promptContextRevision = 0L
+
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -69,6 +73,8 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         db.setForeignKeyConstraintsEnabled(true)
     }
 
+    /** Lock the store before SQLite so prompt-context invalidation cannot race a transaction. */
+    @Synchronized
     fun <T> transaction(block: () -> T): T {
         val db = writableDatabase
         db.beginTransaction()
@@ -98,6 +104,7 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 content TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 feedback INTEGER NOT NULL DEFAULT 0,
+                prompt_context TEXT NOT NULL DEFAULT '',
                 FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             )
         """.trimIndent())
@@ -151,7 +158,10 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Additive schema changes belong here. Never drop learned or personal data.
+        // Additive schema changes only. Never drop learned or personal data.
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE messages ADD COLUMN prompt_context TEXT NOT NULL DEFAULT ''")
+        }
     }
 
     fun newConversation(title: String = "New conversation"): Long {
@@ -187,8 +197,10 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         }, "id=?", arrayOf(id.toString()))
     }
 
+    @Synchronized
     fun deleteConversation(id: Long) {
         writableDatabase.delete("conversations", "id=?", arrayOf(id.toString()))
+        clearPromptContexts()
         if (listConversations().isEmpty()) newConversation()
     }
 
@@ -200,17 +212,18 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             put("created_at", now)
             put("updated_at", now)
         })
+        clearPromptContexts()
     }
 
     fun messages(conversationId: Long, limit: Int = 80): List<ChatMessage> = readableDatabase.rawQuery(
-        "SELECT id,conversation_id,role,content,created_at,feedback FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?",
+        "SELECT id,conversation_id,role,content,created_at,feedback,prompt_context FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?",
         arrayOf(conversationId.toString(), limit.coerceIn(1, 200).toString())
     ).use { cursor ->
         buildList {
             while (cursor.moveToNext()) add(
                 ChatMessage(
                     cursor.getLong(0), cursor.getLong(1), cursor.getString(2),
-                    cursor.getString(3), cursor.getLong(4), cursor.getInt(5)
+                    cursor.getString(3), cursor.getLong(4), cursor.getInt(5), cursor.getString(6)
                 )
             )
         }.asReversed()
@@ -229,12 +242,38 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         return id
     }
 
+    @Synchronized
     fun updateMessage(id: Long, content: String) {
-        writableDatabase.update("messages", ContentValues().apply { put("content", safeText(content, 24_000)) }, "id=?", arrayOf(id.toString()))
+        writableDatabase.update("messages", ContentValues().apply {
+            put("content", safeText(content, 24_000))
+            put("prompt_context", "")
+        }, "id=?", arrayOf(id.toString()))
+        clearPromptContexts()
     }
 
+    @Synchronized
+    fun promptContextRevision(): Long = promptContextRevision
+
+    /** Store retrieval context only if no memory/document edit raced with prompt construction. */
+    @Synchronized
+    fun setPromptContext(messageId: Long, context: String, expectedRevision: Long): Boolean {
+        if (expectedRevision != promptContextRevision) return false
+        val updated = writableDatabase.update("messages", ContentValues().apply {
+            put("prompt_context", safeText(context, 2_000))
+        }, "id=? AND role='user'", arrayOf(messageId.toString()))
+        return updated > 0
+    }
+
+    @Synchronized
+    fun clearPromptContexts() {
+        promptContextRevision++
+        writableDatabase.execSQL("UPDATE messages SET prompt_context='' WHERE prompt_context!=''")
+    }
+
+    @Synchronized
     fun deleteMessage(id: Long) {
         writableDatabase.delete("messages", "id=?", arrayOf(id.toString()))
+        clearPromptContexts()
     }
 
     fun setFeedback(messageId: Long, feedback: Int) {
@@ -249,6 +288,7 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         )
     }
 
+    @Synchronized
     fun addMemory(
         category: String,
         content: String,
@@ -259,7 +299,7 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         val value = safeText(content, 2_000).trim()
         require(value.isNotBlank()) { "Memory cannot be empty." }
         val now = System.currentTimeMillis()
-        return writableDatabase.insertOrThrow("memories", null, ContentValues().apply {
+        val id = writableDatabase.insertOrThrow("memories", null, ContentValues().apply {
             put("category", category.take(40).ifBlank { "knowledge" })
             put("content", value)
             put("source", source.take(80))
@@ -268,8 +308,11 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             put("confirmed", if (confirmed) 1 else 0)
             put("importance", importance.coerceIn(1, 5))
         })
+        clearPromptContexts()
+        return id
     }
 
+    @Synchronized
     fun updateMemory(id: Long, category: String, content: String, confirmed: Boolean) {
         val value = safeText(content, 2_000).trim()
         require(value.isNotBlank())
@@ -279,15 +322,20 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             put("updated_at", System.currentTimeMillis())
             put("confirmed", if (confirmed) 1 else 0)
         }, "id=?", arrayOf(id.toString()))
+        clearPromptContexts()
     }
 
+    @Synchronized
     fun deleteMemory(id: Long) {
         writableDatabase.delete("memories", "id=?", arrayOf(id.toString()))
+        clearPromptContexts()
     }
 
+    @Synchronized
     fun clearMemories(category: String? = null) {
         if (category.isNullOrBlank()) writableDatabase.delete("memories", null, null)
         else writableDatabase.delete("memories", "category=?", arrayOf(category))
+        clearPromptContexts()
     }
 
     fun memories(limit: Int = 500): List<MemoryRecord> = readableDatabase.rawQuery(
@@ -300,13 +348,81 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
     }
 
     fun relevantMemories(query: String, limit: Int = 5): List<MemoryRecord> {
-        val terms = terms(query)
-        if (terms.isEmpty()) return emptyList()
+        val queryTerms = terms(query)
+        if (queryTerms.isEmpty()) return emptyList()
         return memories().mapNotNull { memory ->
             val memoryTerms = terms(memory.content)
-            val overlap = terms.count { it in memoryTerms }
-            if (overlap == 0) null else memory to (overlap.toDouble() / terms.size + memory.importance * 0.025)
+            val overlap = queryTerms.count { it in memoryTerms }
+            if (overlap == 0) null else memory to (overlap.toDouble() / queryTerms.size + memory.importance * 0.025)
         }.sortedByDescending { it.second }.take(limit).map { it.first }
+    }
+
+    /** Returns only exact positive examples explicitly imported/taught by the user. */
+    fun findTaughtResponse(query: String): String? {
+        val normalizedQuery = TextNormalizer.normalize(query)
+        if (normalizedQuery.isBlank()) return null
+        val pattern = Regex("(?is)^when asked [\\\"“](.+?)[\\\"”], answer:\\s*(.+?)\\s*$")
+        return memories(limit = 2_000)
+            .asSequence()
+            .filter { it.confirmed && !it.category.equals("correction", ignoreCase = true) }
+            .mapNotNull { memory ->
+                val match = pattern.matchEntire(memory.content) ?: return@mapNotNull null
+                val taughtQuestion = TextNormalizer.normalize(match.groupValues[1])
+                val response = match.groupValues[2].trim()
+                if (taughtQuestion == normalizedQuery && response.isNotBlank()) response else null
+            }
+            .firstOrNull()
+    }
+
+    /** Deterministic retrieval for personal questions that should work with no model loaded. */
+    fun answerPersonalQuestion(query: String): String? {
+        val text = TextNormalizer.normalize(query)
+        val nameQuestions = setOf("what is my name", "do you know my name", "can you tell me my name", "what did i tell you my name was")
+        val personal = memories(limit = 2_000).filter { it.confirmed && it.category.equals("personal", ignoreCase = true) }
+        if (text in nameQuestions) {
+            val name = personal.asSequence().mapNotNull { memory ->
+                val patterns = listOf(
+                    Regex("(?i)\\bmy name is\\s+([^.!?;]+)"),
+                    Regex("(?i)\\bcall me\\s+([^.!?;]+)"),
+                    Regex("(?i)\\bthe user's name is\\s+([^.!?;]+)")
+                )
+                patterns.firstNotNullOfOrNull { it.find(memory.content)?.groupValues?.get(1)?.trim() }
+            }.firstOrNull { it.isNotBlank() }
+            return name?.let { "Your name is $it." } ?: "I don't have your name saved yet. You can say “Remember my name is …” and confirm the memory."
+        }
+        if (text in setOf("what do you remember about me", "what do you know about me", "tell me what you remember about me")) {
+            val facts = personal.take(3).map { it.content }
+            return if (facts.isEmpty()) "I don't have any confirmed personal memories saved yet."
+            else "Here are the personal memories saved on this device: ${facts.joinToString("; ")}."
+        }
+        if (text in setOf("what do i like", "what are my preferences", "what do i prefer")) {
+            val preferences = personal.filter { Regex("(?i)\\b(i like|i prefer|i enjoy)\\b").containsMatchIn(it.content) }.take(3)
+            return if (preferences.isEmpty()) "I don't have a confirmed preference saved for you yet."
+            else "Your saved preference${if (preferences.size == 1) " is" else "s are"}: ${preferences.joinToString("; ") { it.content }}."
+        }
+        return null
+    }
+
+    /** Narrow local facts/document answers; unrelated memories are never dumped into the reply. */
+    fun answerRelevantLocalKnowledge(query: String): String? {
+        val text = TextNormalizer.normalize(query)
+        val asksSaved = text.startsWith("what did i teach you about ") ||
+            text.startsWith("what do you remember about ") ||
+            text.startsWith("what did i save about ")
+        val asksDocuments = text.startsWith("what do my documents say about ") ||
+            text.startsWith("search my documents for ")
+        if (!asksSaved && !asksDocuments) return null
+        val topic = when {
+            asksSaved -> text.substringAfterLast(" about ").trim()
+            else -> text.substringAfterLast(" about ").trim().ifBlank { text.substringAfterLast(" for ").trim() }
+        }
+        if (topic.isBlank()) return null
+        if (asksSaved) {
+            val facts = relevantMemories(topic, 3).filterNot { it.category.equals("correction", ignoreCase = true) }
+            return facts.takeIf { it.isNotEmpty() }?.joinToString(" ") { "From local memory: ${it.content}" }
+        }
+        val passages = relevantPassages(topic, 2)
+        return passages.takeIf { it.isNotEmpty() }?.joinToString(" ") { (title, passage) -> "From $title: $passage" }
     }
 
     private fun memoryFrom(cursor: android.database.Cursor) = MemoryRecord(
@@ -314,6 +430,7 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         cursor.getLong(4), cursor.getLong(5), cursor.getInt(6) == 1, cursor.getInt(7)
     )
 
+    @Synchronized
     fun addDocument(title: String, text: String): Long {
         require(text.length <= MAX_DOCUMENT_CHARS) { "Documents are limited to 250,000 characters." }
         val normalized = safeText(text, MAX_DOCUMENT_CHARS)
@@ -323,11 +440,13 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         }
         require(totals.first < MAX_DOCUMENT_COUNT) { "NOVA stores up to $MAX_DOCUMENT_COUNT text documents. Delete one before importing another." }
         require(totals.second + normalized.length <= MAX_TOTAL_DOCUMENT_CHARS) { "The local document text limit is $MAX_TOTAL_DOCUMENT_CHARS characters. Delete documents before importing more." }
-        return writableDatabase.insertOrThrow("documents", null, ContentValues().apply { 
+        val id = writableDatabase.insertOrThrow("documents", null, ContentValues().apply {
             put("title", safeText(title, 120).ifBlank { "Imported document" })
             put("content", normalized)
             put("created_at", System.currentTimeMillis())
         })
+        clearPromptContexts()
+        return id
     }
 
     fun documents(): List<StoredDocument> = readableDatabase.rawQuery(
@@ -339,8 +458,10 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         }
     }
 
+    @Synchronized
     fun deleteDocument(id: Long) {
         writableDatabase.delete("documents", "id=?", arrayOf(id.toString()))
+        clearPromptContexts()
     }
 
     fun relevantPassages(query: String, limit: Int = 3): List<Pair<String, String>> {
@@ -422,14 +543,14 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         val query = "%${safeText(text, 100)}%"
         if (query == "%%") return emptyList()
         return readableDatabase.rawQuery(
-            "SELECT c.id,c.title,c.created_at,c.updated_at,m.id,m.conversation_id,m.role,m.content,m.created_at,m.feedback " +
+            "SELECT c.id,c.title,c.created_at,c.updated_at,m.id,m.conversation_id,m.role,m.content,m.created_at,m.feedback,m.prompt_context " +
                 "FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.content LIKE ? COLLATE NOCASE ORDER BY m.id DESC LIMIT ?",
             arrayOf(query, limit.coerceIn(1, 500).toString())
         ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
                     val conversation = Conversation(cursor.getLong(0), cursor.getString(1), cursor.getLong(2), cursor.getLong(3))
-                    val message = ChatMessage(cursor.getLong(4), cursor.getLong(5), cursor.getString(6), cursor.getString(7), cursor.getLong(8), cursor.getInt(9))
+                    val message = ChatMessage(cursor.getLong(4), cursor.getLong(5), cursor.getString(6), cursor.getString(7), cursor.getLong(8), cursor.getInt(9), cursor.getString(10))
                     add(conversation to message)
                 }
             }
@@ -466,7 +587,7 @@ class AssistantStore(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
 
     companion object {
         private const val DATABASE_NAME = "nova-local.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
         const val MAX_DOCUMENT_CHARS = 250_000
         const val MAX_DOCUMENT_COUNT = 100
         const val MAX_TOTAL_DOCUMENT_CHARS = 10_000_000

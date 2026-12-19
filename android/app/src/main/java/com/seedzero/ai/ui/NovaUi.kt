@@ -63,6 +63,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -383,7 +384,7 @@ private fun ChatScreen(
     LaunchedEffect(state.messages.size, state.streamingText.length, state.actionPlan, state.statusMessage) {
         val extra = if (state.generating || state.actionPlan != null || state.statusMessage.isNotBlank()) 1 else 0
         val last = (state.messages.size + extra).coerceAtLeast(0)
-        if (last > 0) listState.animateScrollToItem(last)
+        if (last > 0) listState.scrollToItem(last)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -433,11 +434,11 @@ private fun ChatScreen(
             onDraftChange = { draft = it.take(8_000) },
             onSend = {
                 val message = draft.trim()
-                if (message.isNotBlank() && !state.generating && !state.actionBusy && !state.importingModel && !state.modelMaintenanceBusy && state.actionPlan == null) { onSend(message); draft = ""; onConsumeSpeech() }
+                if (message.isNotBlank() && !state.generating && !state.processingMessage && !state.actionBusy && !state.importingModel && !state.modelMaintenanceBusy && !state.benchmarking) { onSend(message); draft = ""; onConsumeSpeech() }
             },
             onStop = onStop,
-            isGenerating = state.generating,
-            isBusy = state.actionBusy || state.importingModel || state.modelMaintenanceBusy || state.actionPlan != null,
+            isGenerating = state.generating || state.processingMessage || state.benchmarking,
+            isBusy = state.processingMessage || state.actionBusy || state.importingModel || state.modelMaintenanceBusy || state.benchmarking,
             onAttach = onAttach,
             onToggleSpeech = onToggleSpeech,
             speechListening = speechListening,
@@ -635,7 +636,7 @@ private fun Composer(
                 enabled = isGenerating || (!isBusy && draft.isNotBlank()),
                 modifier = Modifier.clip(CircleShape).background(if (isGenerating) Color(0xFF492326) else if (!isBusy && draft.isNotBlank()) Mint else PanelRaised)
             ) {
-                Icon(if (isGenerating) Icons.Default.Close else Icons.Default.Send, contentDescription = if (isGenerating) "Stop generation" else "Send message", tint = if (isGenerating) Danger else if (draft.isNotBlank() && !isBusy) Ink else Muted)
+                Icon(if (isGenerating) Icons.Default.Close else Icons.Default.Send, contentDescription = if (isGenerating) "Stop current NOVA operation" else "Send message", tint = if (isGenerating) Danger else if (draft.isNotBlank() && !isBusy) Ink else Muted)
             }
         }
         Text("Messages are stored locally. Device actions require your confirmation.", modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 5.dp), fontSize = 9.sp, color = Muted)
@@ -885,52 +886,157 @@ private fun ModelScreen(state: MainUiState, viewModel: MainViewModel, onPickMode
     val info = state.modelInfo
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PageHeading("Local model", "GGUF · private app storage · ARM64")
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp)) {
-            Column(Modifier.fillMaxWidth().padding(17.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("SEED ZERO engine", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                        Text(if (info.engineAvailable) "Pinned llama.cpp · CPU inference" else "Native engine is missing from this APK", color = if (info.engineAvailable) Muted else Danger, fontSize = 11.sp)
-                    }
-                    StatusDot(if (info.engineAvailable) Mint else Danger)
-                }
-                HorizontalDivider(color = Hairline)
-                Text(if (info.imported) info.name.ifBlank { "Imported GGUF model" } else "No model imported", fontWeight = FontWeight.Medium)
-                if (info.imported) Text("${info.sizeLabel} · ${if (info.loaded) "loaded in RAM" else "stored on device, not loaded"}", color = if (info.loaded) Mint else Muted, fontSize = 12.sp)
-                Text("Import a Qwen2.5 instruction GGUF, for example qwen2.5-1.5b-instruct-q3_k_m.gguf or a smaller 0.5B quantized GGUF. Choose the file yourself; NOVA never downloads a model.", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
-                Text("A valid GGUF header is only a file check. llama.cpp validates architecture and available memory when you load it. Keep free space for a safe copy; your previous model is preserved until the new one loads successfully.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
-                if (state.importingModel) {
-                    val progress = state.importProgress
-                    Text(if (progress == null || progress.total <= 0) "Importing model…" else "Copying ${formatBytes(progress.copied)} of ${formatBytes(progress.total)}", color = Sky, fontSize = 12.sp)
-                    CircularProgressIndicator(Modifier.size(20.dp), color = Mint, strokeWidth = 2.dp)
-                    OutlinedButton(onClick = viewModel::cancelModelImport, modifier = Modifier.fillMaxWidth()) { Text("Cancel import") }
-                } else {
-                    Button(onClick = onPickModel, enabled = info.engineAvailable && !state.actionBusy && !state.generating && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text(if (info.imported) "Import / replace model" else "Choose GGUF model") }
-                    if (info.imported) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            FilledTonalButton(onClick = viewModel::loadModel, enabled = info.engineAvailable && !info.loaded && !state.actionBusy && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text(if (info.loaded) "Loaded" else "Load") }
-                            OutlinedButton(onClick = viewModel::unloadModel, enabled = info.loaded && !state.actionBusy && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text("Unload from RAM") }
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(17.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("SEED ZERO engine", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                                Text(if (info.engineAvailable) "Pinned llama.cpp · optimized ARM64 CPU inference" else "Native engine is missing from this APK", color = if (info.engineAvailable) Muted else Danger, fontSize = 11.sp)
+                            }
+                            StatusDot(if (info.engineAvailable) Mint else Danger)
                         }
-                        OutlinedButton(onClick = onDelete, enabled = !state.actionBusy && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text("Delete stored model", color = Danger) }
+                        HorizontalDivider(color = Hairline)
+                        Text(if (info.imported) info.name.ifBlank { "Imported GGUF model" } else "No model imported", fontWeight = FontWeight.Medium)
+                        if (info.imported) Text("${info.sizeLabel} · ${if (info.loaded) "loaded in RAM" else "stored on device, not loaded"}", color = if (info.loaded) Mint else Muted, fontSize = 12.sp)
+                        if (info.metadataName.isNotBlank()) Text("GGUF model metadata: ${info.metadataName}", color = Sky, fontSize = 12.sp)
+                        Text("Import a Qwen2.5 instruction GGUF, for example qwen2.5-1.5b-instruct-q3_k_m.gguf or a smaller 0.5B quantized GGUF. Choose the file yourself; NOVA never downloads a model.", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+                        Text("A valid GGUF header is only a file check. llama.cpp validates architecture and available memory when you load it. Keep free space for a safe copy; your previous model is preserved until the new one loads successfully.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                        if (state.importingModel) {
+                            val progress = state.importProgress
+                            Text(if (progress == null || progress.total <= 0) "Importing model…" else "Copying ${formatBytes(progress.copied)} of ${formatBytes(progress.total)}", color = Sky, fontSize = 12.sp)
+                            CircularProgressIndicator(Modifier.size(20.dp), color = Mint, strokeWidth = 2.dp)
+                            OutlinedButton(onClick = viewModel::cancelModelImport, modifier = Modifier.fillMaxWidth()) { Text("Cancel import") }
+                        } else {
+                            Button(onClick = onPickModel, enabled = info.engineAvailable && !state.actionBusy && !state.generating && !state.processingMessage && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text(if (info.imported) "Import / replace model" else "Choose GGUF model") }
+                            if (info.imported) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    FilledTonalButton(onClick = viewModel::loadModel, enabled = info.engineAvailable && !info.loaded && !state.actionBusy && !state.generating && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text(if (info.loaded) "Loaded" else "Load") }
+                                    OutlinedButton(onClick = viewModel::unloadModel, enabled = info.loaded && !state.actionBusy && !state.generating && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.weight(1f)) { Text("Unload from RAM") }
+                                }
+                                OutlinedButton(onClick = onDelete, enabled = !state.actionBusy && !state.generating && !state.benchmarking && !state.modelMaintenanceBusy && state.actionPlan == null, modifier = Modifier.fillMaxWidth()) { Text("Delete stored model", color = Danger) }
+                            }
+                        }
+                    }
+                }
+            }
+            if (state.modelMaintenanceBusy) item {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                    CircularProgressIndicator(Modifier.size(16.dp), color = Mint, strokeWidth = 2.dp)
+                    Text("Responding to Android's memory request…", color = Sky, fontSize = 12.sp)
+                }
+            }
+            if (!info.engineAvailable) item {
+                StatusBanner("This APK cannot run local inference. Rebuild through the NOVA Android workflow with the pinned llama.cpp source step enabled.", true)
+            }
+            item { PerformanceControls(state.settings, viewModel) }
+            item { BenchmarkCard(state, viewModel) }
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0D1820)), shape = RoundedCornerShape(18.dp)) {
+                    Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("DEVICE CARE", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+                        Text("Warm requests reuse the loaded model and compatible KV prefix. The default inactivity timeout is 5 minutes; manual unload and Android memory-pressure unload remain available. Performance varies with model quantization, free RAM, thermal state and background apps.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
                     }
                 }
             }
         }
-        if (state.modelMaintenanceBusy) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+    }
+}
+
+@Composable
+private fun PerformanceControls(settings: AppSettings, viewModel: MainViewModel) {
+    val customUpdate: ((AppSettings) -> AppSettings) -> Unit = { transform ->
+        viewModel.updateSettings { current -> transform(current).copy(performanceProfile = "custom") }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        SettingsCard("Performance profile", "Model threads, prompt size and response length trade speed, heat and battery use.") {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    listOf("ultra_fast" to "Ultra Fast", "balanced" to "Balanced").forEach { (value, label) ->
+                        FilterChip(selected = settings.performanceProfile == value, onClick = { viewModel.selectPerformanceProfile(value) }, label = { Text(label, fontSize = 11.sp) })
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    listOf("high_quality" to "High Quality", "custom" to "Custom").forEach { (value, label) ->
+                        FilterChip(selected = settings.performanceProfile == value, onClick = { viewModel.selectPerformanceProfile(value) }, label = { Text(label, fontSize = 11.sp) })
+                    }
+                }
+            }
+            Text(when (settings.performanceProfile) {
+                "ultra_fast" -> "2 threads · 512 context · 48-token reply · minimal history · fast response mode."
+                "high_quality" -> "4 threads · 2,048 context · 192-token reply · up to 4 recent turns."
+                "custom" -> "Manual values are active. The benchmark can suggest a measured thread count."
+                else -> "3 threads · 1,024 context · 96-token reply · 3 recent turns · temperature 0.6."
+            }, color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+        }
+        SettingsCard("CPU threads", "Start at 3. Use the benchmark below to measure 2, 3 and 4 threads on this device.") {
+            ChipChoices(listOf(1, 2, 3, 4), settings.cpuThreads) { value -> customUpdate { it.copy(cpuThreads = value) } }
+        }
+        SettingsCard("Context and response", "Fit is checked with the imported model tokenizer; oldest history is trimmed before the current request.") {
+            Text("Context tokens", color = Muted, fontSize = 11.sp)
+            ChipChoices(listOf(512, 768, 1_024, 1_536, 2_048), settings.contextTokens) { value -> customUpdate { it.copy(contextTokens = value) } }
+            Text("Maximum response tokens", color = Muted, fontSize = 11.sp)
+            ChipChoices(listOf(48, 64, 96, 128, 192, 256), settings.maxTokens) { value -> customUpdate { it.copy(maxTokens = value) } }
+            Text("Recent conversation turns: ${settings.conversationTurns}", color = Muted, fontSize = 11.sp)
+            ChipChoices(listOf(0, 1, 2, 3, 4, 6, 8), settings.conversationTurns) { value -> customUpdate { it.copy(conversationTurns = value) } }
+        }
+        SettingsCard("Prompt processing batch", "The value is capped to the actual context and native micro-batch size.") {
+            ChipChoices(listOf(32, 64, 128, 256, 512), settings.promptBatchSize) { value -> customUpdate { it.copy(promptBatchSize = value) } }
+        }
+        SettingsCard("Temperature", "Lower values are more deterministic; temperature does not change native prompt speed.") {
+            Text("${"%.2f".format(java.util.Locale.ROOT, settings.temperature)}", color = Mint, fontSize = 12.sp)
+            Slider(value = settings.temperature, onValueChange = { value -> customUpdate { it.copy(temperature = value) } }, valueRange = 0.1f..1.2f, steps = 10)
+        }
+        SettingsCard("Model inactivity timeout", "The loaded model stays warm between messages, then unloads from RAM after this idle period. The stored model and data are kept.") {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                listOf(0, 60, 180).forEach { seconds ->
+                    FilterChip(selected = settings.modelInactivityTimeoutSeconds == seconds, onClick = { customUpdate { it.copy(modelInactivityTimeoutSeconds = seconds) } }, label = { Text(if (seconds == 0) "Off" else "${seconds / 60}m", fontSize = 10.sp) })
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                listOf(300, 600, 1_200).forEach { seconds ->
+                    FilterChip(selected = settings.modelInactivityTimeoutSeconds == seconds, onClick = { customUpdate { it.copy(modelInactivityTimeoutSeconds = seconds) } }, label = { Text("${seconds / 60}m", fontSize = 10.sp) })
+                }
+            }
+        }
+        SettingsSwitch(
+            title = "Fast response mode",
+            detail = "Use concise replies and short history. Ask for an expanded answer when needed.",
+            checked = settings.fastResponseMode,
+            onChecked = { checked -> customUpdate { it.copy(fastResponseMode = checked) } }
+        )
+    }
+}
+
+@Composable
+private fun BenchmarkCard(state: MainUiState, viewModel: MainViewModel) {
+    SettingsCard("On-device benchmark", "Uses one fixed local prompt and a short generation, with two trials each at 2, 3 and 4 CPU threads. Results are measured on this device; keep it cool and plugged in for repeatable tests.") {
+        Button(
+            onClick = viewModel::benchmarkModel,
+            enabled = state.modelInfo.imported && state.modelInfo.engineAvailable && !state.generating && !state.processingMessage && !state.benchmarking && !state.actionBusy && !state.modelMaintenanceBusy && state.actionPlan == null,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(if (state.benchmarking) "Benchmarking…" else "Benchmark CPU threads") }
+        if (state.benchmarking) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CircularProgressIndicator(Modifier.size(16.dp), color = Mint, strokeWidth = 2.dp)
-                Text("Responding to Android's memory request…", color = Sky, fontSize = 12.sp)
+                Text("Measuring real prompt and generation time…", color = Sky, fontSize = 11.sp)
+                TextButton(onClick = viewModel::stopGeneration) { Text("Stop", color = Danger) }
             }
         }
-        if (!info.engineAvailable) {
-            StatusBanner("This APK cannot run local inference. Rebuild through the NOVA Android workflow with the pinned llama.cpp source step enabled.", true)
+        state.benchmarkResults.forEach { result ->
+            Text(
+                "${result.threads} threads · prompt ${"%.1f".format(java.util.Locale.ROOT, result.promptTokensPerSecond)} tok/s · generation ${"%.2f".format(java.util.Locale.ROOT, result.generationTokensPerSecond)} tok/s · init ${result.contextCreationMs}ms",
+                color = if (state.benchmarkRecommendation == result.threads) Mint else Muted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
         }
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0D1820)), shape = RoundedCornerShape(18.dp)) {
-            Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("DEVICE CARE", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
-                Text("Loading checks Android's current available RAM. Battery saver, context size and CPU threads are configurable in Settings. NOVA stops inference when backgrounded; Android may request a model unload when the app is hidden or memory is low.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
-            }
+        state.benchmarkRecommendation?.let { threads ->
+            Text("Fastest stable measured profile: $threads threads, based on prompt processing plus short generation time.", color = Mint, fontSize = 11.sp, lineHeight = 15.sp)
+            OutlinedButton(onClick = viewModel::useRecommendedThreads, modifier = Modifier.fillMaxWidth()) { Text("Use $threads threads") }
         }
+        if (state.lastModelLoadMs > 0) Text("Last model load: ${state.lastModelLoadMs}ms", color = Muted, fontSize = 10.sp)
     }
 }
 
@@ -940,39 +1046,9 @@ private fun SettingsScreen(settings: AppSettings, update: ((AppSettings) -> AppS
         PageHeading("Settings", "Local controls · nothing is uploaded")
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
-                SettingsCard("Performance profile", "CPU threads and prompt length trade speed, heat and battery use.") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("battery" to "Battery", "balanced" to "Balanced", "performance" to "Performance").forEach { (value, label) ->
-                            FilterChip(selected = settings.performanceMode == value, onClick = {
-                                update { current -> current.copy(
-                                    performanceMode = value,
-                                    contextTokens = when (value) { "battery" -> 768; "performance" -> 2_048; else -> 1_024 },
-                                    maxTokens = when (value) { "battery" -> 64; "performance" -> 256; else -> 128 }
-                                ) }
-                            }, label = { Text(label, fontSize = 11.sp) })
-                        }
-                    }
-                    Text(when (settings.performanceMode) {
-                        "battery" -> "2 CPU threads · 768-token context by default · 64-token reply limit."
-                        "performance" -> "4 CPU threads · 2,048-token context · up to 256 output tokens. May increase heat and battery use."
-                        else -> "3 CPU threads · 1,024-token context · 128-token reply limit."
-                    }, color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
-                }
-            }
-            item {
-                SettingsCard("Context window", "The engine rejects prompts that do not fit; it never silently drops model errors.") {
-                    ChipChoices(listOf(512, 768, 1_024, 1_536, 2_048), settings.contextTokens) { value -> update { it.copy(contextTokens = value) } }
-                }
-            }
-            item {
-                SettingsCard("Maximum reply", "Longer outputs need more RAM and time.") {
-                    ChipChoices(listOf(64, 128, 256), settings.maxTokens) { value -> update { it.copy(maxTokens = value) } }
-                }
-            }
-            item {
                 SettingsSwitch(
                     title = "Use saved memories and documents",
-                    detail = "Relevant excerpts may be added to local prompts. Turn this off to keep saved context out of model replies.",
+                    detail = "Only relevant local excerpts may be included in an inference prompt. Device actions and local identity never need a model.",
                     checked = settings.useSavedContext,
                     onChecked = { checked -> update { it.copy(useSavedContext = checked) } }
                 )
@@ -986,14 +1062,19 @@ private fun SettingsScreen(settings: AppSettings, update: ((AppSettings) -> AppS
                 )
             }
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(15.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Text("PRIVACY & APP IDENTITY", color = Mint, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 1.2.sp)
-                        Text("NOVA · SEED ZERO · version 4.0.0", fontWeight = FontWeight.SemiBold)
-                        Text("Application ID: com.seedzero.ai · Minimum Android: 9 (API 28) · ARM64 native inference.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
-                        Text("No Internet permission, account, analytics, ads, or Android cloud backup. Model files are not included. Android may still expose system UI for an action you confirm; protected settings remain under Android's control.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
-                        Text("This NOVA identity installs separately from the predecessor application ID com.seedzero.app; Android does not treat it as an in-place update.", color = Sky, fontSize = 11.sp, lineHeight = 16.sp)
-                    }
+                SettingsCard("NOVA identity", "The assistant identity is local and independent of the imported model publisher.") {
+                    Text("NOVA · SEED ZERO · personal offline AI assistant · Android · version 4.1.0", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    OutlinedTextField(
+                        value = settings.ownerName,
+                        onValueChange = { value -> update { it.copy(ownerName = value.take(80)) } },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("App creator / owner name") },
+                        supportingText = { Text("Optional; used only in local identity answers.") }
+                    )
+                    Text("Application ID: com.seedzero.ai · Minimum Android: 9 (API 28) · ARM64 native inference.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                    Text("No Internet permission, account, analytics, ads, or Android cloud backup. Model files are not included. Android may still expose system UI for an action you confirm; protected settings remain under Android's control.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                    Text("This NOVA identity installs separately from the predecessor application ID com.seedzero.app; Android does not treat it as an in-place update.", color = Sky, fontSize = 11.sp, lineHeight = 16.sp)
                 }
             }
         }

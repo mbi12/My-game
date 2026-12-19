@@ -2,6 +2,7 @@
 node_modules/
 www/
 dist/nova-android/
+artifacts/nova-source-*.zip
 
 # Android/Gradle build outputs and local SDK config
 android/.gradle/
