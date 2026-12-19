@@ -1,6 +1,7 @@
 package com.seedzero.ai.commands
 
 import com.seedzero.ai.data.AssistantStore
+import java.text.Normalizer
 import java.util.Locale
 
 sealed interface DeviceAction {
@@ -213,6 +214,39 @@ object DeviceCommandParser {
         return hasTarget && hasIntent
     }
 
+    /** Keep the user's app-name casing for the review text while matching commands normalized. */
+    private fun originalAppName(input: String): String? {
+        var text = Normalizer.normalize(input, Normalizer.Form.NFKC)
+            .replace(Regex("[^\\p{L}\\p{N}%:]+"), " ")
+            .trim()
+            .replace(Regex("\\s+"), " ")
+        val prefixes = listOf("hey nova ", "hello nova ", "nova ", "please ", "can you ", "could you ", "would you ", "will you ")
+        var changed: Boolean
+        do {
+            changed = false
+            for (prefix in prefixes) {
+                if (text.startsWith(prefix, ignoreCase = true)) {
+                    text = text.drop(prefix.length).trim()
+                    changed = true
+                    break
+                }
+            }
+        } while (changed)
+        val suffixes = listOf(" for me", " please", " thanks", " thank you")
+        do {
+            changed = false
+            for (suffix in suffixes) {
+                if (text.endsWith(suffix, ignoreCase = true)) {
+                    text = text.dropLast(suffix.length).trim()
+                    changed = true
+                    break
+                }
+            }
+        } while (changed)
+        val match = Regex("(?i)^(?:open|launch|start)\\s+(?:the\\s+)?(?:app\\s+)?(.{1,80})$").matchEntire(text) ?: return null
+        return match.groupValues[1].trim().removePrefix("app ").trim().take(80).ifBlank { null }
+    }
+
     private fun parseSingle(input: String): DeviceAction? {
         if (TextNormalizer.isHypotheticalOrNegative(input)) return null
         val text = TextNormalizer.commandForm(input)
@@ -301,7 +335,10 @@ object DeviceCommandParser {
             val app = match.groupValues[1].trim().removePrefix("app ").trim()
             val excluded = setOf("settings", "camera", "calculator", "wi fi", "wifi", "bluetooth", "timer", "alarm", "do not disturb", "flashlight", "flash", "torch", "routine")
             val normalizedApp = app.lowercase(Locale.ROOT)
-            if (app.isNotBlank() && normalizedApp !in excluded && !normalizedApp.startsWith("routine ")) return DeviceAction.LaunchApp(app)
+            if (app.isNotBlank() && normalizedApp !in excluded && !normalizedApp.startsWith("routine ")) {
+                val displayName = originalAppName(input)?.takeIf { TextNormalizer.normalize(it) == normalizedApp } ?: app
+                return DeviceAction.LaunchApp(displayName)
+            }
         }
         return null
     }

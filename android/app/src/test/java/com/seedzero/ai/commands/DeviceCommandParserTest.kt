@@ -36,6 +36,7 @@ class DeviceCommandParserTest {
         assertEquals(DeviceAction.Camera, DeviceCommandParser.parse("Open camera"))
         assertEquals(DeviceAction.Calculator, DeviceCommandParser.parse("Open calculator"))
         assertEquals(DeviceAction.LaunchApp("Calendar"), DeviceCommandParser.parse("Open Calendar"))
+        assertEquals(DeviceAction.LaunchApp("YouTube"), DeviceCommandParser.parse("Hey Nova, please open YouTube for me"))
         assertNull(DeviceCommandParser.parse("How do I open the camera?"))
         assertNull(DeviceCommandParser.parse("Turn on Bluetooth"))
         assertNull(DeviceCommandParser.parse("Could you maybe launch something?"))
