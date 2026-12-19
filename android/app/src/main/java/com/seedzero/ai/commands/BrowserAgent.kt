@@ -3,7 +3,7 @@ package com.seedzero.ai.commands
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.SearchManager
+import android.app.SearchManager
 import java.net.IDN
 import java.net.URI
 import java.util.Locale
