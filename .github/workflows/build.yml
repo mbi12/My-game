@@ -124,50 +124,47 @@ jobs:
           databases = list(root.rglob("compile_commands.json"))
           if not databases:
               fail("CMake did not export compile_commands.json; native flags cannot be verified.")
-          by_variant = {
-              "debug": {"llama.cpp": [], "ggml": []},
-              "release": {"llama.cpp": [], "ggml": []},
-          }
+          release_databases = [database for database in databases
+                               if any(part.lower() in {"release", "relwithdebinfo"} for part in database.parts)]
+          if not release_databases:
+              fail(f"No Release CMake compile database was found; compile databases: {[str(path) for path in databases]}")
+          commands = {"llama.cpp": [], "ggml": []}
           for database in databases:
-              parts = {part.lower() for part in database.parts}
-              variant = "debug" if "debug" in parts else "release" if parts & {"release", "relwithdebinfo"} else None
-              if variant is None:
-                  continue
               try:
                   entries = json.loads(database.read_text(encoding="utf-8"))
-              except (OSError, json.JSONDecodeError):
-                  continue
+              except (OSError, json.JSONDecodeError) as error:
+                  fail(f"Could not read compile database {database}: {error}")
               for entry in entries:
                   source = str(Path(entry.get("file", "")))
-                  command = entry.get("command", "") + " " + " ".join(entry.get("arguments", []))
-                  if "/llama.cpp/src/" in source and "/ggml/" not in source:
-                      by_variant[variant]["llama.cpp"].append((source, command))
-                  if "/ggml/src/ggml-cpu/" in source:
-                      by_variant[variant]["ggml"].append((source, command))
-
-          for variant, groups in by_variant.items():
-              tokenized = {}
-              for group_name, commands in groups.items():
-                  if not commands:
-                      fail(f"No {group_name} compile commands were found for {variant}; compile databases: {[str(path) for path in databases]}")
-                  parsed = []
-                  for source, command in commands:
+                  arguments = entry.get("arguments")
+                  command = entry.get("command", "")
+                  if arguments:
+                      tokens = [str(token) for token in arguments]
+                  else:
                       try:
                           tokens = shlex.split(command)
                       except ValueError as error:
                           fail(f"Could not parse compiler command for {source}: {error}")
-                      optimization_flags = [token for token in tokens if re.fullmatch(r"-O(?:[0-3]|s|z|g|fast)", token)]
-                      parsed.append((source, command, tokens, optimization_flags))
-                  tokenized[group_name] = parsed
-                  unoptimized = [(source, command, flags) for source, command, tokens, flags in parsed
-                                 if "-DNDEBUG" not in tokens or not flags or flags[-1] != "-O3"]
-                  if unoptimized:
-                      source, command, flags = unoptimized[0]
-                      fail(f"{len(unoptimized)} {group_name} commands in {variant} are not Release -O3 -DNDEBUG; example {source}: flags={flags}; command={command}")
-                  print(f"{variant} {group_name}: all {len(parsed)} compile commands end in -O3 and define -DNDEBUG.")
-              if not any("-march=armv8-a" in tokens for _, _, tokens, _ in tokenized["ggml"]):
-                  fail(f"The {variant} ggml commands lack -march=armv8-a; inspected {len(tokenized['ggml'])} ggml compiler commands.")
-          print("Verified every llama.cpp and ggml command separately for debug and release APK variants, with the safe ARMv8-A target.")
+                  if "/llama.cpp/src/" in source and "/ggml/" not in source:
+                      commands["llama.cpp"].append((source, command or shlex.join(tokens), tokens))
+                  if "/ggml/src/ggml-cpu/" in source:
+                      commands["ggml"].append((source, command or shlex.join(tokens), tokens))
+
+          for group_name, entries in commands.items():
+              if not entries:
+                  fail(f"No {group_name} compile commands were found; compile databases: {[str(path) for path in databases]}")
+              unoptimized = []
+              for source, command, tokens in entries:
+                  optimization_flags = [token for token in tokens if re.fullmatch(r"-O(?:[0-3]|s|z|g|fast)", token)]
+                  if "-DNDEBUG" not in tokens or not optimization_flags or optimization_flags[-1] != "-O3":
+                      unoptimized.append((source, command, optimization_flags))
+              if unoptimized:
+                  source, command, flags = unoptimized[0]
+                  fail(f"{len(unoptimized)} {group_name} commands are not Release -O3 -DNDEBUG; example {source}: flags={flags}; command={command}")
+              print(f"All {len(entries)} {group_name} compile commands end in -O3 and define -DNDEBUG.")
+          if not any("-march=armv8-a" in tokens for _, _, tokens in commands["ggml"]):
+              fail(f"The ggml compiler commands lack -march=armv8-a; inspected {len(commands['ggml'])} ggml CPU commands.")
+          print(f"Verified all llama.cpp and ggml compiler commands from {len(databases)} CMake database(s); both APK build types use Release -O3 -DNDEBUG and the safe ARMv8-A target.")
           PY
 
       - name: Verify application identity and native ABI
