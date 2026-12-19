@@ -17,7 +17,7 @@ import kotlinx.coroutines.ensureActive
     val loaded: Boolean = false,
     val engineAvailable: Boolean = LlamaEngine.available
 ) {
-    val sizeLabel: String get() = formatBytes(bytes)
+    val sizeLabel: String get() = ModelManager.formatBytes(bytes)
 }
 
 data class ModelImportProgress(val copied: Long, val total: Long)
